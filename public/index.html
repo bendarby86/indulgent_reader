@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Indulgent Reader</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <!-- ── Login Screen ── -->
+  <div id="login-screen" class="screen active">
+    <div class="login-card">
+      <div class="login-logo">
+        <svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M8 8C8 8 14 6 24 6C34 6 40 8 40 8V38C40 38 34 36 24 36C14 36 8 38 8 38V8Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M8 14C8 14 14 12 24 12C34 12 40 14 40 14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          <path d="M8 20C8 20 14 18 24 18C34 18 40 20 40 20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          <path d="M8 26C8 26 14 24 24 24C34 24 40 26 40 26" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          <path d="M8 32C8 32 14 30 24 30C34 30 40 32 40 32" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </div>
+     <h1>Indulgent Reader</h1>
+        <p class="login-subtitle">A social reader</p>
+      <form id="login-form">
+        <div class="form-group">
+          <label for="login-name">Your Name</label>
+          <input type="text" id="login-name" placeholder="e.g. Clara" autocomplete="off">
+        </div>
+        <div class="form-group">
+          <label for="login-passphrase">Club Passphrase</label>
+          <input type="password" id="login-passphrase" placeholder="Enter the passphrase" autocomplete="off">
+        </div>
+        <button type="submit" class="btn-primary">Enter the Study</button>
+        <p id="login-error" class="error-msg"></p>
+      </form>
+    </div>
+  </div>
+
+  <!-- ── Main App ── -->
+  <div id="app-screen" class="screen">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn" id="toggle-sidebar" title="Toggle sidebar">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+        <h2 id="book-title" class="topbar-title">Indulgent Reader</h2>
+      </div>
+      <div class="topbar-right">
+        <div class="font-size-control">
+          <button class="icon-btn" id="font-decrease" title="Decrease font size">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><text x="2" y="12" font-size="12" font-weight="600" fill="currentColor">A-</text></svg>
+          </button>
+          <span class="font-size-value" id="font-size-value" title="Font size">18</span>
+          <button class="icon-btn" id="font-increase" title="Increase font size">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><text x="1" y="12" font-size="12" font-weight="600" fill="currentColor">A+</text></svg>
+          </button>
+        </div>
+        <button class="icon-btn" id="theme-toggle" title="Toggle theme (light/sepia/dark)">
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M15 10.5A6.5 6.5 0 017.5 3a6.5 6.5 0 107.5 7.5z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <div id="members-indicator" class="members-indicator" title="Club members">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 8c1.657 0 3-1.343 3-3S9.657 2 8 2s-3 1.343-3 3 1.343 3 3 3zm0 2c-2.761 0-5 1.79-5 4v2h10v-2c0-2.21-2.239-4-5-4z" fill="currentColor"/></svg>
+          <span id="member-count">0</span>
+        </div>
+        <button class="icon-btn" id="panel-toggle" title="Toggle annotations panel">
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M3 3h10v12H3z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M15 6h2M15 10h2M15 14h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+        <button class="icon-btn" id="upload-btn" title="Upload a book">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M10 3v10m0 0l-3-3m3 3l3-3M3 14v2a1 1 0 001 1h12a1 1 0 001-1v-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="main-layout">
+      <!-- ── Sidebar Backdrop (mobile) ── -->
+      <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+      <!-- ── Bookshelf Sidebar ── -->
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-section">
+          <h3>Bookshelf</h3>
+          <div id="book-list" class="book-list"></div>
+        </div>
+ 
+        <div class="sidebar-section progress-section" id="progress-section" style="display:none;">
+          <h3>Progress</h3>
+          <div id="progress-list" class="progress-list"></div>
+        </div>
+        <div class="sidebar-section bookmark-section" id="bookmark-section" style="display:none;">
+          <h3>Bookmarks</h3>
+          <div id="bookmark-list" class="bookmark-list"></div>
+        </div>
+        <div class="sidebar-section">
+          <h3>Members</h3>
+          <div id="member-list" class="member-list"></div>
+        </div>
+        <div class="sidebar-section">
+          <button class="btn-secondary logout-btn" id="logout-btn">Log Out</button>
+        </div>
+      </aside>
+
+      <!-- ── Reader Area ── -->
+      <main class="reader-area" id="reader-area">
+        <!-- Welcome state -->
+        <div id="welcome-state" class="welcome-state">
+          <div class="welcome-content">
+            <svg width="64" height="64" viewBox="0 0 64 64" fill="none" class="welcome-icon">
+              <path d="M12 12C12 12 20 9 32 9C44 9 52 12 52 12V48C52 48 44 45 32 45C20 45 12 48 12 48V12Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M12 20C12 20 20 17 32 17C44 17 52 20 52 20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+            <h2>Welcome</h2>
+            <p>Select a book from the shelf to begin reading, or upload a new ePUB to share with the club.</p>
+            <button class="btn-primary" id="welcome-upload-btn">Upload a Book</button>
+          </div>
+        </div>
+
+        <!-- Reader -->
+        <div id="reader-container" class="reader-container hidden">
+          <div id="epub-reader" class="epub-reader"></div>
+          <div class="reader-scrollbar" id="reader-scrollbar">
+            <div class="reader-scrollbar-track" id="reader-scrollbar-track" tabindex="0" role="slider" aria-label="Book progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="reader-scrollbar-thumb" id="reader-scrollbar-thumb"></div>
+              <div class="reader-scrollbar-markers" id="reader-scrollbar-markers"></div>
+            </div>
+          </div>
+          <div class="reader-nav">
+            <button class="nav-btn" id="prev-chapter">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M10 12l-4-4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              Prev
+            </button>
+             <button class="nav-btn bookmark-btn" id="bookmark-toggle" title="Bookmark this chapter">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 2.5C3 1.94772 3.44772 1.5 4 1.5H12C12.5523 1.5 13 1.94772 13 2.5V14.5L8 11L3 14.5V2.5Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
+            </button>
+            <button class="nav-btn" id="next-chapter">
+              Next
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M6 4l4 4-4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+
+          </div>
+        </div>
+      </main>
+
+      <!-- ── Panel Backdrop (mobile) ── -->
+      <div class="panel-backdrop" id="panel-backdrop"></div>
+      <!-- ── Right Panel ── -->
+      <aside class="annotations-panel" id="annotations-panel">
+        <div class="panel-header">
+          <button class="icon-btn panel-close mobile-only" id="panel-close" title="Close panel">
+            <svg width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M4 4l10 10M14 4L4 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+          <div class="panel-tabs">
+            <button class="panel-tab active" id="tab-annotations" data-tab="annotations">Annotations</button>
+          </div>
+          <div class="panel-header-actions">
+            <span id="annotation-count" class="panel-badge">0</span>
+            <button class="icon-btn" id="export-btn" title="Export annotations">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 10v2a1 1 0 001 1h8a1 1 0 001-1v-2M6 7l2 2 2-2M8 3v6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="annotations-list" class="annotations-list">
+          <div class="empty-state">
+            <p>No annotations on this page yet.</p>
+            <p class="empty-hint">Highlight some text to leave a voice note.</p>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- ── Record Modal ── -->
+    <div id="record-modal" class="modal hidden">
+      <div class="modal-backdrop"></div>
+      <div class="modal-content">
+        <div class="record-header">
+          <h3>Annotation</h3>
+          <button class="icon-btn modal-close" id="record-close">
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <div class="record-excerpt">
+          <p id="record-excerpt-text" class="excerpt-text"></p>
+        </div>
+        <div class="annotation-mode-toggle">
+          <button class="mode-btn active" id="mode-text" data-mode="text">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 4h10M3 8h10M3 12h7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            Text
+          </button>
+          <button class="mode-btn" id="mode-voice" data-mode="voice">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 1v6M5 7a3 3 0 006 0V1M4 10v1a3 3 0 006 0v-1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M2 12h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            Voice
+          </button>
+        </div>
+        <!-- Text annotation area -->
+        <div class="text-annotation-area" id="text-annotation-area">
+          <textarea id="annotation-text" placeholder="Write your note..." rows="4"></textarea>
+          <button class="btn-primary" id="save-text-btn" style="margin-top:12px;width:100%;">Save Note</button>
+        </div>
+        <!-- Voice recording controls -->
+        <div class="voice-annotation-area" id="voice-annotation-area" style="display:none;">
+          <div class="record-controls">
+            <div id="record-waveform" class="waveform">
+              <div class="waveform-bars"></div>
+            </div>
+            <div class="record-timer" id="record-timer">0:00</div>
+            <button id="record-btn" class="btn-record">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"/>
+                <circle cx="12" cy="12" r="4" fill="currentColor"/>
+              </svg>
+              <span>Record</span>
+            </button>
+            <button id="stop-btn" class="btn-stop hidden">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>
+              </svg>
+              <span>Stop</span>
+            </button>
+          </div>
+          <div class="record-actions hidden" id="record-actions">
+            <button class="btn-secondary" id="record-retake">Retake</button>
+            <button class="btn-secondary" id="record-preview">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                <polygon points="5,3 19,12 5,21" fill="currentColor"/>
+              </svg>
+              <span>Preview</span>
+            </button>
+            <button class="btn-primary" id="record-save">Save Annotation</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ── Search Modal ── -->
+    <div id="search-modal" class="modal hidden">
+      <div class="modal-backdrop"></div>
+      <div class="modal-content search-modal-content">
+        <div class="modal-header">
+          <h3>Search in Book</h3>
+          <button class="icon-btn modal-close" id="search-close">
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <div class="search-bar">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <input type="text" id="search-input" placeholder="Search..." autocomplete="off">
+          <span id="search-count" class="search-count"></span>
+        </div>
+        <div id="search-results" class="search-results">
+          <div class="empty-state">
+            <p>Type to search across chapters</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ── Bookmark Note Modal ── -->
+    <div id="bookmark-modal" class="modal hidden">
+      <div class="modal-backdrop"></div>
+      <div class="modal-content bookmark-modal-content">
+        <div class="modal-header">
+          <h3>Bookmark Note</h3>
+          <button class="icon-btn modal-close" id="bookmark-modal-close">
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <p class="bookmark-modal-hint">Add an optional note to this bookmark.</p>
+        <textarea id="bookmark-note-text" placeholder="e.g. Important passage for discussion..." rows="3"></textarea>
+        <button class="btn-primary" id="bookmark-save-btn" style="margin-top:16px;width:100%;">Save Bookmark</button>
+      </div>
+    </div>
+
+    <!-- ── Upload Modal ── -->
+    <div id="upload-modal" class="modal hidden">
+      <div class="modal-backdrop"></div>
+      <div class="modal-content">
+        <div class="modal-header">
+          <h3>Upload a Book</h3>
+          <button class="icon-btn modal-close" id="upload-close">
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <div id="drop-zone" class="drop-zone">
+          <svg width="40" height="40" viewBox="0 0 40 40" fill="none">
+            <path d="M20 10v14m0 0l-4-4m4 4l4-4M8 26v3a2 2 0 002 2h20a2 2 0 002-2v-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <p>Drop an ePUB file here</p>
+          <p class="drop-hint">or click to browse</p>
+          <input type="file" id="file-input" accept=".epub" hidden>
+        </div>
+        <div id="upload-form" class="upload-form hidden">
+          <div class="file-info">
+            <span id="upload-filename" class="filename"></span>
+            <span id="upload-size" class="filesize"></span>
+          </div>
+          <div class="form-group">
+            <label for="upload-title">Title</label>
+            <input type="text" id="upload-title" placeholder="Book title">
+          </div>
+          <div class="form-group">
+            <label for="upload-author">Author</label>
+            <input type="text" id="upload-author" placeholder="Author name">
+          </div>
+          <button class="btn-primary" id="upload-submit">Add to Bookshelf</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Hidden audio element for playback ── -->
+  <audio id="audio-player" preload="none"></audio>
+
+  <!-- ── JSZip (required by epub.js) ── -->
+  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+  <!-- ── epub.js ── -->
+  <script src="/js/epub.min.js"></script>
+
+  <!-- ── App Scripts ── -->
+  <script src="js/api.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
