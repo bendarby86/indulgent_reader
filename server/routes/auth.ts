@@ -26,11 +26,12 @@ router.post("/login", async (c) => {
   if (!passphrase) {
     return c.json({ error: "Passphrase is required" }, 400);
   }
-  const stored = settings.getPassphrase();
+  let stored = settings.getPassphrase();
 
   if (!stored) {
     const hash = createHash("sha256").update(defaultPassphrase).digest("hex");
     settings.setPassphrase(hash);
+    stored = hash;
   }
 
   const hash = createHash("sha256").update(passphrase).digest("hex");

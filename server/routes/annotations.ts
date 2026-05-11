@@ -25,6 +25,7 @@ router.get("/book/:bookId", (c: any) => {
       id: a.id,
       chapter_href: a.chapter_href,
       css_selector: a.css_selector,
+      location_index: a.location_index,
       audio_path: a.audio_path,
       duration: a.duration,
       text_excerpt: a.text_excerpt,
@@ -137,7 +138,7 @@ router.post("/", async (c: any) => {
   const body = (await c.req.json()) as {
     bookId: number; chapterHref: string; textExcerpt: string;
     cssSelector?: string; startOffset?: number; endOffset?: number;
-    parentId?: number; audioPath?: string; duration?: number; note?: string; cfi?: string;
+    parentId?: number; audioPath?: string; duration?: number; note?: string; cfi?: string; locationIndex?: number;
   };
 
   const book = books.get(body.bookId);
@@ -151,6 +152,7 @@ router.post("/", async (c: any) => {
     note: body.note,
     startOffset: body.startOffset,
     endOffset: body.endOffset,
+    locationIndex: body.locationIndex,
     userId: user.id,
     userName: user.name,
     userColor: user.color,
@@ -184,6 +186,7 @@ router.post("/with-voice", async (c: any) => {
   const duration = parseFloat(formData.get("duration") as string) || undefined;
   const parentId = formData.get("parentId") ? parseInt(formData.get("parentId") as string) : undefined;
   const cfi = formData.get("cfi") as string | undefined;
+  const locationIndex = formData.get("locationIndex") ? parseInt(formData.get("locationIndex") as string) : undefined;
 
   const book = books.get(bookId);
   if (!book) return c.json({ error: "Book not found" }, 404);
@@ -202,6 +205,7 @@ router.post("/with-voice", async (c: any) => {
     chapterHref,
     textExcerpt,
     cssSelector: cfi || undefined,
+    locationIndex,
     userId: user.id,
     userName: user.name,
     userColor: user.color,

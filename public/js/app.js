@@ -30,11 +30,12 @@ const App = {
   // ── Init ──
   progressSaveTimer: null,
   _scrollbarDragging: false,
-   _skipNextRelocated: false,
+   _skipRelocatedCount: 0,
    _skipNextTrackClick: false,
    _locationsGenerated: false,
    _lastTargetLocation: 0,
   _hasSavedProgress: false,
+  _resumePct: null,
   currentLocationIndex: 0,
   currentLocationValue: 0,
   lastSavedLocation: null,
@@ -49,14 +50,30 @@ const App = {
     await this.checkAuth();
   },
 
-  patchIframes() {
-    // Prevent epub.js from sandboxing iframes so our injected scripts can run.
-    // Must run at init time, before any epub.js rendering.
-    // epub.js creates iframes via innerHTML (bypasses createElement), so we
-    // need to intercept at multiple levels to strip sandbox SYNCHRONOUSLY
-    // before the iframe is added to the DOM and starts loading.
-    if (Document.prototype._studyPatched) return;
-    Document.prototype._studyPatched = true;
+   patchIframes() {
+     // Prevent epub.js from sandboxing iframes so our injected scripts can run.
+     // Must run at init time, before any epub.js rendering.
+     // epub.js creates iframes via innerHTML (bypasses createElement), so we
+     // need to intercept at multiple levels to strip sandbox SYNCHRONOUSLY
+     // before the iframe is added to the DOM and starts loading.
+     if (Document.prototype._studyPatched) return;
+     Document.prototype._studyPatched = true;
+
+     // Monkey-patch Range setStart / setEnd to silently swallow epub.js
+     // CFI resolution errors.  epub.js location-map CFIs contain internal
+     // offsets that don't always match the current DOM, causing uncaught
+     // IndexSizeError inside requestAnimationFrame callbacks.
+     if (!Range.prototype._studyPatched) {
+       Range.prototype._studyPatched = true;
+       const origSetStart = Range.prototype.setStart;
+       const origSetEnd = Range.prototype.setEnd;
+       Range.prototype.setStart = function(node, offset) {
+         try { origSetStart.call(this, node, offset); } catch {}
+       };
+       Range.prototype.setEnd = function(node, offset) {
+         try { origSetEnd.call(this, node, offset); } catch {}
+       };
+     }
 
     // 1. Override createElement / createElementNS
     const origCreateElement = Document.prototype.createElement;
@@ -508,9 +525,16 @@ const App = {
       if (file && file.name.endsWith('.epub')) this.processSelectedFile(file);
     });
 
-    // Chapter navigation
-    this.dom.prevChapter.addEventListener('click', () => this.prevChapter());
-    this.dom.nextChapter.addEventListener('click', () => this.nextChapter());
+    // Chapter navigation - hold to repeat (like keyboard arrow keys)
+    this.dom.prevChapter.addEventListener('mousedown', (e) => this.startChapterHold(e, 'prev'));
+    this.dom.prevChapter.addEventListener('touchstart', (e) => this.startChapterHold(e, 'prev'), { passive: false });
+    this.dom.prevChapter.addEventListener('mouseleave', () => this.stopChapterHold());
+    this.dom.nextChapter.addEventListener('mousedown', (e) => this.startChapterHold(e, 'next'));
+    this.dom.nextChapter.addEventListener('touchstart', (e) => this.startChapterHold(e, 'next'), { passive: false });
+    this.dom.nextChapter.addEventListener('mouseleave', () => this.stopChapterHold());
+    document.addEventListener('mouseup', () => this.stopChapterHold());
+    document.addEventListener('touchend', () => this.stopChapterHold());
+    document.addEventListener('touchcancel', () => this.stopChapterHold());
 
     // Bookmark toggle
     this.dom.bookmarkToggle.addEventListener('click', () => this.toggleBookmark());
@@ -528,6 +552,12 @@ const App = {
     this.dom.modeVoiceBtn.addEventListener('click', () => this.setAnnotationMode('voice'));
 
     // Text annotation save
+    this.dom.saveTextBtn.addEventListener('pointerdown', () => {
+      this._saving = true;
+      // Safety: clear the flag if the click doesn't follow within 2s
+      clearTimeout(this._saveSafetyTimer);
+      this._saveSafetyTimer = setTimeout(() => { this._saving = false; }, 2000);
+    });
     this.dom.saveTextBtn.addEventListener('click', () => this.saveTextAnnotation());
 
     // Audio player events
@@ -983,14 +1013,26 @@ const App = {
       this.dom.bookList.innerHTML = '<p style="font-size:0.82rem;color:var(--text-muted);padding:8px;">No books yet</p>';
       return;
     }
+
+    // Same palette as the server's memberColors — one per book, hashed by title
+    const bookColors = [
+      "#8B6F47", "#6B8E6B", "#7B6886", "#8B7355",
+      "#5F7D8B", "#8B5E3C", "#6E7B8B", "#7D8B5F",
+      "#8B5F7D", "#5F8B7D", "#8B7D5F", "#7D5F8B",
+      "#5F6B8B", "#8B6B5F", "#6B5F8B",
+    ];
+    const hashName = (s) => { let h = 0; for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0; return Math.abs(h); };
+
     books.forEach((book) => {
       const el = document.createElement('div');
       el.className = 'book-item';
       el.dataset.id = book.id;
       const initial = book.title.charAt(0).toUpperCase();
       const pct = book.progress?.pct_complete || 0;
+      const colorIdx = hashName(book.title.toLowerCase()) % bookColors.length;
+      const color = bookColors[colorIdx];
       el.innerHTML = `
-        <div class="book-cover">${initial}</div>
+        <div class="book-cover" style="background:${color}">${initial}</div>
         <div class="book-info">
           <div class="title">${this.escHtml(book.title)}</div>
           <div class="author">${this.escHtml(book.author)}</div>
@@ -1037,10 +1079,18 @@ const App = {
   },
 
  async openBook(book) {
-     this.currentBook = book;
+      // Flush progress for the previous book before switching, so the
+      // debounced timer doesn't fire with a stale currentBookId.
+      if (this.currentBookId) {
+        await this.saveProgressNow();
+      }
+
+      this.currentBook = book;
      this.currentBookId = book.id;
      this.lastSavedLocation = null;
      this._locationsGenerated = false;
+     this.currentLocationIndex = 0;
+     this.currentLocationValue = 0;
 
     // Get saved progress BEFORE loadEpub so totalLocations is set correctly
     // for the locations.generate() callback's remapping logic.
@@ -1069,37 +1119,46 @@ const App = {
       this.updatePanelBackdrop();
     }
 
-    // Store saved CFI for the locations.generate() callback to use
-    this._savedResumeCfi = savedProgress?.cfi || null;
+   // Store saved resume target for after locations are generated
+     this._savedResumeTarget = savedProgress?.cfi || savedProgress?.chapter_href || null;
+     // Store saved percentage so the relocated handler can restore the
+     // correct scrollbar position, rather than relying on locationFromCfi
+     // which can map differently across sessions (font size changes, etc.)
+     this._resumePct = savedProgress?.pct_complete ?? null;
 
-    // Load ePUB
-    await this.loadEpub(book);
+     // Load ePUB — returns the locations.generate() promise
+     const locationsReady = await this.loadEpub(book);
 
-   // Restore saved position or start from beginning
-    if (savedProgress) {
-      // Restore location values so scrollbar thumb positions correctly
-      this.currentLocationIndex = savedProgress.locations_current || 0;
-      this.currentLocationValue = savedProgress.locations_current || 0;
-      if (savedProgress.locations_length) {
-        this.totalLocations = savedProgress.locations_length;
-      }
-      // Wait a tick for epub.js to be ready, then jump to saved location
-      setTimeout(() => {
-        try {
-          // Skip the relocated event — locations.generate() may not have
-          // finished yet, so locationFromCfi would fail and locations.current()
-          // could return 0, resetting the thumb. The locations.generate()
-          // callback will position the thumb correctly once it completes.
-          this._skipNextRelocated = true;
-          this._lastTargetLocation = this.currentLocationIndex;
-          // Use saved CFI for exact position, fall back to chapter_href
-          const target = savedProgress.cfi || savedProgress.chapter_href;
-          this.rendition?.display(target);
-        } catch {}
-      }, 300);
-    }
+    // Restore saved position or start from beginning
+     if (savedProgress) {
+       await locationsReady;
+       // Navigate to the chapter first so epub.js loads it fresh,
+       // then navigate to the exact CFI within the loaded chapter.
+       // This avoids the CFI-path resolution issues that occur when
+       // jumping directly to a deep intra-chapter position.
+       const target = this._savedResumeTarget;
+       if (target) {
+         if (savedProgress.chapter_href && target !== savedProgress.chapter_href) {
+           this._skipRelocatedCount++;
+           await this.rendition?.display(savedProgress.chapter_href);
+           // Re-set _resumePct (consumed by the chapter navigation above)
+           this._resumePct = savedProgress.pct_complete ?? null;
+         }
+         this._skipRelocatedCount++;
+         await this.rendition?.display(target);
+       } else {
+         this._resumePct = null;
+       }
+     } else {
+       this._resumePct = null;
+     }
 
-    // Load annotations
+    // Load annotations — clear all highlight state so the explicit
+    // call always renders, even if async loadAnnotations from prior
+    // relocated events are still running or have set the guard.
+    this.highlightsRenderedChapter = null;
+    clearTimeout(this._highlightRetryTimer);
+    this._highlightRendering = false;
     await this.loadAnnotations();
 
     // Load bookmarks
@@ -1171,8 +1230,8 @@ const App = {
 
           // Skip the initial relocated event — it fires for the first page and would
           // overwrite currentLocationIndex before the saved position is restored.
-          this._skipNextRelocated = true;
-        await this.rendition.display();
+          this._skipRelocatedCount++;
+         await this.rendition.display();
 
          // Force-apply theme to all iframes after display completes
          this.applyTheme();
@@ -1181,70 +1240,70 @@ const App = {
 
          // Navigation events
          this.rendition.on('relocated', (location) => {
-                const wasSkipped = this._skipNextRelocated;
-                this._skipNextRelocated = false;
-
-                // Check drag state BEFORE clearing it — during active scrollbar drag,
-                // relocated fires ~10/sec and must NOT overwrite the thumb position
-                const wasDragging = this._scrollbarDragging;
-                // Clear drag state so keyboard/button navigation after a scrollbar
-                // interaction isn't blocked by a lingering flag
-                this._scrollbarDragging = false;
-
-                this._currentCfi = location.start.cfi;
-               this.currentChapter = location.start.href;
-               this.updateChapterInfo();
-       try {
-                  const views = this.rendition.getViews();
-                  if (views && views.length) {
-                    views.forEach((view) => this.onChapterDisplay(view));
-                  }
-                } catch {}
-
-               // Set flag before DOM-modifying call so any secondary relocated event
-               // (triggered by renderHighlights wrapping text in spans) is suppressed
-               this._skipNextRelocated = true;
-               this.loadAnnotations();
-               this._skipNextRelocated = false;
-
-               this.updateBookmarkState(this.currentBookmarks);
-               this.applyTheme();
-
-               if (wasDragging) {
-                   // Actively dragging — keep thumb at drag position, don't recalculate
-                   return;
+                 // Counter-based skip: decrement and check if still skipping.
+                 // Using a counter instead of a boolean prevents intermediate
+                 // relocated events from consuming the skip flag before the
+                 // intended navigation (e.g. resume from saved position).
+                 const wasSkipped = this._skipRelocatedCount > 0;
+                 if (wasSkipped) {
+                   this._skipRelocatedCount--;
                  }
 
-                if (!wasSkipped && this._locationsGenerated) {
-                   // Calculate location from actual CFI — always use CFI as source of truth
-                   // so the stored values match what epub.js actually landed on.
-                   // Skip this recalculation when wasSkipped is true, because the caller
-                   // (keyboard nav, track click, etc.) already set the correct position
-                   // and the CFI-derived value may differ, causing arrow keys to navigate
-                   // from the wrong index. Also skip if locations haven't finished
-                   // generating — locationFromCfi returns 0 against an empty map,
-                   // which would reset the thumb to the beginning.
-                   try {
-                     let val = null;
-                     if (this.epub?.locations?.locationFromCfi && location?.start?.cfi) {
-                       val = this.epub.locations.locationFromCfi(location.start.cfi);
-                     }
-                     if ((val == null || val < 0) && this.epub?.locations?.current && typeof this.epub.locations.current === 'function') {
-                       val = this.epub.locations.current();
-                     }
-                     if ((val == null || val < 0) && this.totalLocations && location?.start?.href) {
-                       const spineIdx = this.spineMap[location.start.href];
-                       if (spineIdx != null && this.spineItems.length > 0) {
-                         const ratio = (spineIdx + 0.5) / this.spineItems.length;
-                         val = Math.round(ratio * this.totalLocations);
-                       }
-                     }
-                     if (val != null && val >= 0) {
-                       this.currentLocationValue = val;
-                       this.currentLocationIndex = val;
-                     }
-                   } catch {}
+                 // Check drag state BEFORE clearing it — during active scrollbar drag,
+                 // relocated fires ~10/sec and must NOT overwrite the thumb position
+                 const wasDragging = this._scrollbarDragging;
+                 // Clear drag state so keyboard/button navigation after a scrollbar
+                 // interaction isn't blocked by a lingering flag
+                 this._scrollbarDragging = false;
+
+                this._currentCfi = location.start.cfi;
+                this.currentChapter = location.start.href;
+                this.updateChapterInfo();
+        try {
+                   const views = this.rendition.getViews();
+                   if (views && views.length) {
+                     views.forEach((view) => this.onChapterDisplay(view));
+                   }
+                 } catch {}
+
+                 // Set flag before DOM-modifying call so any secondary relocated event
+                 // (triggered by renderHighlights wrapping text in spans) is suppressed
+                 this._skipRelocatedCount++;
+                 this.loadAnnotations();
+                 this._skipRelocatedCount = Math.max(0, this._skipRelocatedCount - 1);
+
+                this.updateBookmarkState(this.currentBookmarks);
+                this.applyTheme();
+
+                if (wasDragging) {
+                    // Actively dragging — keep thumb at drag position, don't recalculate
+                    return;
                   }
+
+                  if (!wasSkipped && this._locationsGenerated) {
+                    // Calculate location from actual CFI — always use CFI as source of truth
+                    // so the stored values match what epub.js actually landed on.
+                    try {
+                      let val = null;
+                      if (this.epub?.locations?.locationFromCfi && location?.start?.cfi) {
+                        val = this.epub.locations.locationFromCfi(location.start.cfi);
+                      }
+                      if ((val == null || val < 0) && this.epub?.locations?.current && typeof this.epub.locations.current === 'function') {
+                        val = this.epub.locations.current();
+                      }
+                      if ((val == null || val < 0) && this.totalLocations && location?.start?.href) {
+                        const spineIdx = this.spineMap[location.start.href];
+                        if (spineIdx != null && this.spineItems.length > 0) {
+                          const ratio = (spineIdx + 0.5) / this.spineItems.length;
+                          val = Math.round(ratio * this.totalLocations);
+                        }
+                      }
+                      if (val != null && val >= 0) {
+                        this.currentLocationValue = val;
+                        this.currentLocationIndex = val;
+                      }
+                    } catch {}
+                   }
                // Restore position for marker navigation — the CFI-based
                  // calculation above reflects the chapter start, not the
                  // annotation's estimated position within the chapter.
@@ -1257,6 +1316,22 @@ const App = {
                    this.currentLocationValue = targetLoc;
                  }
                  this._navigatingFromMarker = false;
+
+                 // Restore saved reading position on resume.  locationFromCfi
+                 // uses the newly generated location map which can map the same
+                 // CFI to a different percentage than the saved session (e.g.
+                 // after font-size or viewport changes).  Use the saved
+                 // pct_complete multiplied by the current totalLocations to
+                 // restore the correct proportional position.
+                 // Only apply after locations have been generated, otherwise
+                 // the initial blank display() would consume the flag.
+                  if (this._resumePct != null && this.totalLocations > 0 && this._locationsGenerated) {
+                    const ratio = this._resumePct / 100;
+                    this.currentLocationIndex = Math.round(ratio * this.totalLocations);
+                    this.currentLocationValue = this.currentLocationIndex;
+                    this._resumePct = null;
+                  }
+
                 this.updateScrollbarThumb();
                   this.onProgressUpdate(location);
             // Re-render highlights after DOM settles only if the chapter changed
@@ -1273,54 +1348,47 @@ const App = {
                      return;
                    }
                    // Skip any relocated event triggered by DOM modifications
-                   this._skipNextRelocated = true;
-                   this.renderHighlights(this._currentChapterAnnotations);
-                   this._skipNextRelocated = false;
+                    this._skipRelocatedCount++;
+                    this.renderHighlights(this._currentChapterAnnotations);
+                    this._skipRelocatedCount = Math.max(0, this._skipRelocatedCount - 1);
                  }
                }
              }, 400);
           });
 
 // Generate locations for progress tracking (once)
-           this.epub.locations.generate(100).then((result) => {
+            const locationsReady = this.epub.locations.generate(100).then((result) => {
               const generated = Array.isArray(result) ? result.length : (typeof result === 'number' ? result : 0);
               this.totalLocations = generated;
               this._locationsGenerated = true;
               this.updateChapterInfo();
 
              if (this._hasSavedProgress) {
-                 // Use locations.current() to get the position epub.js actually
-                 // rendered, consistent with what the relocated handler computes.
-                 // Delay to ensure rendition.display(target) (scheduled at 300ms)
-                 // has finished rendering the saved page.
-                 setTimeout(() => {
-                  try {
-                    const cur = this.epub.locations.current();
-                    if (cur != null && cur >= 0 && generated > 0) {
-                      this.currentLocationIndex = cur;
-                      this.currentLocationValue = cur;
-                    }
-                  } catch {}
-                  this.updateScrollbarThumb();
-                  this.onProgressUpdate();
-                  this.loadAllBookAnnotations();
-                  this._markersRendered = true;
-                  if (this._pendingHighlights) {
-                    this._skipNextRelocated = true;
-                    this.renderHighlights(this._pendingHighlights);
-                    this._skipNextRelocated = false;
-                    this._pendingHighlights = null;
-                  }
-                }, 500);
-              } else {
+                   // The relocated handler from rendition.display(target) has already
+                   // fired with _locationsGenerated === true (because loadEpub now
+                   // returns the locations.generate() promise, so openBook waits for
+                   // it before calling display(target)). The handler calculated the
+                   // correct location from the actual displayed CFI and updated the
+                   // scrollbar thumb. We only need to load annotations/markers/highlights.
+                   setTimeout(() => {
+                    this.loadAllBookAnnotations();
+                    this._markersRendered = true;
+                    if (this._pendingHighlights) {
+                    this._skipRelocatedCount++;
+                      this.renderHighlights(this._pendingHighlights);
+                      this._skipRelocatedCount = Math.max(0, this._skipRelocatedCount - 1);
+                      this._pendingHighlights = null;
+                     }
+                   }, 500);
+               } else {
                 this.refreshLocation();
                 this.onProgressUpdate();
                 this.loadAllBookAnnotations();
                 this._markersRendered = true;
                 if (this._pendingHighlights) {
-                  this._skipNextRelocated = true;
-                  this.renderHighlights(this._pendingHighlights);
-                  this._skipNextRelocated = false;
+                 this._skipRelocatedCount++;
+                 this.renderHighlights(this._pendingHighlights);
+                 this._skipRelocatedCount = Math.max(0, this._skipRelocatedCount - 1);
                   this._pendingHighlights = null;
                 }
               }
@@ -1333,6 +1401,7 @@ const App = {
         this.setupSwipeGestures();
         this.setupPanelSwipe();
 
+        return locationsReady;
     } catch (err) {
       console.error('Failed to load ePUB:', err);
       this.dom.epubReader.innerHTML = `
@@ -1419,9 +1488,9 @@ const App = {
       // Selection and Range objects. Communicates with parent via
       // window.parent.App.handleIframeSelection(text, rect, iframeRect).
       if (!doc.getElementById('study-selection-handler')) {
-        const selScript = doc.createElement('script');
-        selScript.id = 'study-selection-handler';
-        selScript.textContent = `
+         const selScript = doc.createElement('script');
+         selScript.id = 'study-selection-handler';
+         selScript.textContent = `
 (function(){
   var lastText='';
   function handleSel(){
@@ -1429,29 +1498,66 @@ const App = {
       var sel=window.getSelection();
       if(!sel||sel.isCollapsed)return;
       var t=sel.toString().trim();
-      if(t.length<(('ontouchstart' in window)?2:6)||t.length>=500)return;
-      var r=sel.getRangeAt(0).getBoundingClientRect();
+      if(t.length<(('ontouchstart' in window)?2:6))return;
+      var origRange=sel.getRangeAt(0);
+      // Skip if the selection is within an existing highlight (user is tapping to view annotation)
+      var container=origRange.commonAncestorContainer;
+      if(container.nodeType===3)container=container.parentNode;
+      if(container&&container.closest&&container.closest('.epub-highlight'))return;
+      var range=origRange;
+      if(t.length>500){
+        try{
+          range=origRange.cloneRange();
+          var root=range.commonAncestorContainer;
+          if(root.nodeType===3)root=root.parentNode;
+          if(!root)throw 0;
+          var tw=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,null,false);
+          var cc=0,node;
+          while(node=tw.nextNode()){
+            var txt=node.textContent||'';
+            if(!txt.length)continue;
+            var ov=!1;
+            try{if(range.comparePoint(node,0)===0)ov=!0}catch(e){}
+            if(!ov){try{if(txt.length>0&&range.comparePoint(node,txt.length-1)===0)ov=!0}catch(e){}}
+            if(!ov)continue;
+            var ns=0,ne=txt.length;
+            if(node===range.startContainer&&range.startContainer.nodeType===3)ns=range.startOffset;
+            if(node===range.endContainer&&range.endContainer.nodeType===3)ne=range.endOffset;
+            var contrib=Math.max(ne-ns,0);
+            if(cc+contrib<=500){cc+=contrib}
+            else{range.setEnd(node,ns+500-cc);break}
+          }
+        }catch(_){}
+      }
+      var text=range.toString().trim();
+      var r=range.getBoundingClientRect();
       var ir={left:0,top:0};
       try{var fe=window.frameElement;if(fe)ir=fe.getBoundingClientRect()}catch(_){}
-      if(t!==lastText){lastText=t;
-        try{window.parent.App.handleIframeSelection(t,{left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height},ir)}catch(_){}
+      var cfi=null;
+      try{var r2=window.parent.App&&window.parent.App.epub&&window.parent.App.epub.cfiFromRange?window.parent.App.epub.cfiFromRange(range):null;cfi=typeof r2==='string'&&r2.length>0?r2:null}catch(_){}
+      if(text!==lastText){lastText=text;
+        try{window.parent.App.handleIframeSelection(text,{left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height},ir,cfi)}catch(_){}
       }
     }catch(_){}
   }
   document.addEventListener('mouseup',handleSel);
-  var st=null;
-  document.addEventListener('selectionchange',function(){clearTimeout(st);st=setTimeout(handleSel,300)});
+  if('ontouchstart' in window){
+    var _scTimer=null;
+    document.addEventListener('selectionchange',function(){
+      if(_scTimer)clearTimeout(_scTimer);
+      _scTimer=setTimeout(handleSel,400);
+    });
+  }
 })();`;
         doc.head.appendChild(selScript);
       }
 
       // ── Long-press word selection + swipe navigation (inside iframe) ──
-      // On touch devices a ~400 ms long press selects the word under the
-      // finger and triggers the annotation toolbar via the existing
-      // selectionchange → handleSelection → showSelectionToolbar path.
-      // Quick horizontal swipes still flip pages through the built-in
-      // swipe handler.  The TouchEvent.prototype.preventDefault hack is
-      // removed — programmatic selection does not need it.
+      // A ~500 ms long press first tries to detect the browser's native
+      // word selection (Chrome/iOS show resize handles).  If none exists,
+      // falls back to programmatic selection.  After the initial toolbar
+      // appears, a debounced selectionchange listener updates it when
+      // the user drags the native selection handles.
       if (!doc.getElementById('study-longpress-select')) {
         const lpScript = doc.createElement('script');
         lpScript.id = 'study-longpress-select';
@@ -1461,9 +1567,10 @@ const App = {
   var lp=null,p=false,sx=0,sy=0,mv=false;
   document.addEventListener('contextmenu',function(e){e.preventDefault()},!0);
   document.addEventListener('touchstart',function(e){
+    try{if(window.parent.App&&window.parent.App.dismissSelectionToolbar)window.parent.App.dismissSelectionToolbar()}catch(_){}
     if(e.touches.length!==1){cLp();return}
     var t=e.touches[0];sx=t.clientX;sy=t.clientY;mv=!1;p=!0;
-    lp=setTimeout(function(){if(!p||mv)return;doLP(sx,sy)},400);
+    lp=setTimeout(function(){if(!p||mv)return;doLP(sx,sy)},500);
   },{capture:!0,passive:!0});
   document.addEventListener('touchmove',function(e){
     if(!p)return;var t=e.touches[0];
@@ -1472,13 +1579,34 @@ const App = {
   document.addEventListener('touchend',cLp,{capture:!0,passive:!0});
   document.addEventListener('touchcancel',cLp,{capture:!0,passive:!0});
   function cLp(){p=!1;clearTimeout(lp)}
+  function notifyParent(range){
+    var text=range.toString().trim();
+    if(text.length<2)return;
+    try{
+      var r=range.getBoundingClientRect();
+      var ir={left:0,top:0};
+      try{var fe=window.frameElement;if(fe)ir=fe.getBoundingClientRect()}catch(_){}
+      var cfi=null;
+      try{var result=window.parent.App&&window.parent.App.epub&&window.parent.App.epub.cfiFromRange?window.parent.App.epub.cfiFromRange(range):null;cfi=typeof result==='string'&&result.length>0?result:null}catch(_){}
+      try{window.parent.App.handleIframeSelection(text,{left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height},ir,cfi)}catch(_){}
+    }catch(_){}
+  }
   function doLP(x,y){
     p=!1;
     try{var el=document.elementFromPoint(x,y);
       if(el&&el.closest&&el.closest('.epub-highlight'))return}catch(_){}
+    // Prefer Chrome/iOS native long-press selection (shows resize handles)
     try{
-      var r=document.caretRangeFromPoint(x,y);
-      if(!r)return;var c=r.startContainer,o=r.startOffset;
+      var sel=window.getSelection();
+      if(sel&&!sel.isCollapsed){
+        var range=sel.getRangeAt(0);
+        if(range.toString().trim().length>=2){notifyParent(range);return}
+      }
+    }catch(_){}
+    // Fallback: programmatic word selection for browsers without native long-press
+    try{
+      var ct=document.caretRangeFromPoint(x,y);
+      if(!ct)return;var c=ct.startContainer,o=ct.startOffset;
       if(c.nodeType===1){var ch=c.childNodes[o];
         if(ch&&ch.nodeType===3){c=ch;o=0}else return}
       if(c.nodeType!==3)return;
@@ -1488,8 +1616,9 @@ const App = {
       while(we<t.length&&/\\S/.test(t[we]))we++;
       if(we-ws<1)return;
       var wr=document.createRange();wr.setStart(c,ws);wr.setEnd(c,we);
-      var sel=window.getSelection();sel.removeAllRanges();sel.addRange(wr);
-      // selectionchange fires → parent debouncedSelection → showSelectionToolbar
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(wr);
+      notifyParent(wr);
     }catch(_){}
   }
   // ── Swipe navigation inside iframe ──
@@ -1701,62 +1830,81 @@ setupEpubObserver() {
 
     const excerpts = annotations
       .filter(a => a.text_excerpt)
-      .map(a => ({ excerpt: a.text_excerpt, color: a.user_color }));
+      .map(a => ({ excerpt: a.text_excerpt, color: a.user_color, cfi: a.css_selector }));
 
     if (!excerpts.length) return false;
 
-    // Always clear first to avoid nested highlights from repeated calls
-    this.clearHighlightsInView(doc);
-    let ok = this.injectTextHighlights(doc.body, excerpts);
-    if (ok) {
-      try { view.repaint?.(); } catch {}
-      // If navigating from a scrollbar marker, scroll the target highlight into view
-      if (this._markerTargetExcerpt) {
-        const target = this._markerTargetExcerpt;
-        this._markerTargetExcerpt = null;
-        try {
-          const highlights = doc.querySelectorAll('.epub-highlight');
-          for (const hl of highlights) {
-            if (hl.textContent.includes(target)) {
-              hl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-              break;
-            }
-          }
-        } catch {}
-      }
-    }
-    return ok;
+     // Always clear first to avoid nested highlights from repeated calls
+     this.clearHighlightsInView(doc);
+     let ok = this.injectTextHighlights(doc.body, excerpts);
+     if (ok) {
+       try { view.repaint?.(); } catch {}
+       // If navigating from a scrollbar marker, scroll the target highlight into view
+       if (this._markerTargetExcerpt) {
+         const target = this._markerTargetExcerpt;
+         this._markerTargetExcerpt = null;
+         try {
+           const highlights = doc.querySelectorAll('.epub-highlight');
+           const normTarget = target.replace(/\s+/g, ' ').trim();
+           let found = false;
+           for (const hl of highlights) {
+             const normHl = hl.textContent.replace(/\s+/g, ' ').trim();
+             if (normHl.includes(normTarget) || normTarget.includes(normHl)) {
+               const rect = hl.getBoundingClientRect();
+               const win = doc.defaultView;
+               if (win && win.scrollTo) {
+                 win.scrollTo({ top: win.scrollY + rect.top - rect.height / 2, behavior: 'smooth' });
+               } else {
+                 hl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+               }
+               found = true;
+               break;
+             }
+           }
+  
+         } catch {}
+       }
+     }
+     return ok;
   },
 
    renderHighlightsInViewFromDoc(doc, annotations) {
-    if (!this.currentBookId || !this.currentChapter) return false;
-    if (!annotations || !annotations.length) return false;
-    if (!doc || !doc.body) return false;
+      if (!this.currentBookId || !this.currentChapter) return false;
+      if (!annotations || !annotations.length) return false;
+      if (!doc || !doc.body) return false;
 
-    const excerpts = annotations
-      .filter(a => a.text_excerpt)
-      .map(a => ({ excerpt: a.text_excerpt, color: a.user_color }));
+      const excerpts = annotations
+        .filter(a => a.text_excerpt)
+        .map(a => ({ excerpt: a.text_excerpt, color: a.user_color, cfi: a.css_selector }));
 
-    if (!excerpts.length) return false;
+      if (!excerpts.length) return false;
 
-    // Always clear first to avoid nested highlights from repeated calls
-    this.clearHighlightsInView(doc);
-    let ok = this.injectTextHighlights(doc.body, excerpts);
+      // Always clear first to avoid nested highlights from repeated calls
+      this.clearHighlightsInView(doc);
+      let ok = this.injectTextHighlights(doc.body, excerpts);
 
-    // If navigating from a scrollbar marker, scroll the target highlight into view
-    if (ok && this._markerTargetExcerpt) {
-      const target = this._markerTargetExcerpt;
-      this._markerTargetExcerpt = null;
-      try {
-        const highlights = doc.querySelectorAll('.epub-highlight');
-        for (const hl of highlights) {
-          if (hl.textContent.includes(target)) {
-            hl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            break;
-          }
-        }
-      } catch {}
-    }
+   // If navigating from a scrollbar marker, scroll the target highlight into view
+     if (ok && this._markerTargetExcerpt) {
+       const target = this._markerTargetExcerpt;
+       this._markerTargetExcerpt = null;
+       try {
+         const highlights = doc.querySelectorAll('.epub-highlight');
+         const normTarget = target.replace(/\s+/g, ' ').trim();
+         for (const hl of highlights) {
+           const normHl = hl.textContent.replace(/\s+/g, ' ').trim();
+           if (normHl.includes(normTarget) || normTarget.includes(normHl)) {
+             const rect = hl.getBoundingClientRect();
+             const win = doc.defaultView;
+             if (win && win.scrollTo) {
+               win.scrollTo({ top: win.scrollY + rect.top - rect.height / 2, behavior: 'smooth' });
+             } else {
+               hl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+             }
+             break;
+           }
+         }
+       } catch {}
+     }
     return ok;
   },
 
@@ -1879,20 +2027,30 @@ setupEpubObserver() {
 
   renderHighlightsWithRetry(annotations, maxAttempts) {
     if (!this.currentChapter) return;
-    if (!annotations || !annotations.length) return;
     if (!this.dom.epubReader) return;
 
-    const chapterKey = this.currentBookId + ':' + this.currentChapter;
-    if (this.highlightsRenderedChapter === chapterKey) return;
+    // If no annotations, clear existing highlights and return
+    if (!annotations || !annotations.length) {
+      const iframes = this.dom.epubReader.querySelectorAll('iframe');
+      for (const iframe of iframes) {
+        try {
+          const doc = iframe.contentDocument || iframe.contentWindow.document;
+          if (doc && doc.body) {
+            this.clearHighlightsInView(doc);
+          }
+        } catch {}
+      }
+      try { this.currentView?.repaint?.(); } catch {}
+      return;
+    }
 
     // Cancel any pending retries and guard against concurrent renders
     clearTimeout(this._highlightRetryTimer);
-    if (this._highlightRendering) return;
     this._highlightRendering = true;
 
     const excerpts = annotations
       .filter(a => a.text_excerpt)
-      .map(a => ({ excerpt: a.text_excerpt, color: a.user_color }));
+      .map(a => ({ excerpt: a.text_excerpt, color: a.user_color, cfi: a.css_selector }));
 
     if (!excerpts.length) {
       this._highlightRendering = false;
@@ -1919,20 +2077,22 @@ setupEpubObserver() {
           if (!doc || !doc.body) continue;
           if (!doc.body.innerHTML || doc.body.innerHTML.length < 100) continue;
 
-          const ok = self.renderHighlightsInViewFromDoc(doc, excerpts.map(e => ({ text_excerpt: e.excerpt, user_color: e.color })));
+          const ok = self.renderHighlightsInViewFromDoc(doc, excerpts.map(e => ({ text_excerpt: e.excerpt, user_color: e.color, css_selector: e.cfi })));
           if (ok) {
             rendered = true;
-            break;
           }
         } catch {}
       }
 
       if (rendered) {
-        self.highlightsRenderedChapter = chapterKey;
-        self._highlightRendering = false;
-      } else {
-        self._highlightRetryTimer = setTimeout(() => tryRender(attempt + 1), delay);
+        try { self.currentView?.repaint?.(); } catch {}
       }
+
+       if (rendered) {
+          self._highlightRendering = false;
+        } else {
+         self._highlightRetryTimer = setTimeout(() => tryRender(attempt + 1), delay);
+       }
     };
 
     tryRender(0);
@@ -1948,6 +2108,17 @@ setupEpubObserver() {
       this.clearHighlightsInView(this.currentView.document);
     } catch (e) {
       console.error('[highlights] clearHighlights error:', e);
+    }
+  },
+
+  clearIframeSelection() {
+    if (!this.dom.epubReader) return;
+    const iframes = this.dom.epubReader.querySelectorAll('iframe');
+    for (const iframe of iframes) {
+      try {
+        const sel = iframe.contentWindow.getSelection();
+        if (sel && !sel.isCollapsed) sel.removeAllRanges();
+      } catch {}
     }
   },
 
@@ -1969,7 +2140,51 @@ setupEpubObserver() {
     }
   },
 
-  injectTextHighlights(container, excerpts) {
+   parseCfiRangeOffsets(cfi) {
+      try {
+        const m = cfi.match(/^epubcfi\((.+)\)$/);
+        if (!m) return null;
+        const inner = m[1];
+        const commaIdx = inner.indexOf(',');
+        if (commaIdx === -1) return null;
+        const startInner = inner.substring(0, commaIdx);
+        const endInner = inner.substring(commaIdx + 1);
+        const extractTerminalOffset = (s) => {
+          const parts = s.split('/');
+          const last = parts[parts.length - 1];
+          const m2 = last.match(/^(\d+)([ip].*)?$/);
+          return m2 ? parseInt(m2[1], 10) : null;
+        };
+        const startOffset = extractTerminalOffset(startInner);
+        const endOffset = extractTerminalOffset(endInner);
+        if (startOffset === null || endOffset === null) return null;
+        return { startOffset, endOffset };
+      } catch (e) {
+        return null;
+      }
+    },
+
+    getRawTextPosition(textNodes, normIdx) {
+      try {
+        const fullRaw = textNodes.map(n => n.textContent).join('');
+        const fullNorm = this.normalizeForMatch(fullRaw);
+        if (normIdx >= fullNorm.length) return fullRaw.length;
+        // Find the character in the raw text that corresponds to normIdx
+        // by finding the shortest raw substring whose normalization starts with fullNorm[0..normIdx]
+        let lo = 0, hi = fullRaw.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          const normMid = this.normalizeForMatch(fullRaw.substring(0, mid)).length;
+          if (normMid <= normIdx) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo;
+      } catch (e) {
+        return normIdx;
+      }
+    },
+
+   injectTextHighlights(container, excerpts) {
     try {
       const doc = container.ownerDocument;
       const self = this;
@@ -1981,10 +2196,16 @@ setupEpubObserver() {
       }
 
       // Find the actual content root — epub.js may wrap content in nested divs
-      const contentRoot = container.querySelector('[id^="chapter"]')
+      let contentRoot = container.querySelector('[id^="chapter"]')
         || container.querySelector('.epub-body')
-        || container.querySelector('body > div')
-        || container;
+        || container.querySelector('body > div');
+
+      // If the selected root is just an empty wrapper (epub.js sometimes
+      // renders a placeholder div), fall back to the full body.
+      if (contentRoot && (!contentRoot.innerHTML || contentRoot.innerHTML.length < 100)) {
+        contentRoot = null;
+      }
+      if (!contentRoot) contentRoot = container;
 
       const collectTextNodes = (parent) => {
         const nodes = [];
@@ -2025,7 +2246,6 @@ setupEpubObserver() {
         allTextNodes = collectTextNodesRecursive(contentRoot);
       }
       if (!allTextNodes.length) {
-        console.log('[highlights] no text nodes yet in', contentRoot.tagName, contentRoot.id ? '(' + contentRoot.id + ')' : '', '| HTML length:', contentRoot.innerHTML ? contentRoot.innerHTML.length : 0);
         return false;
       }
 
@@ -2036,37 +2256,129 @@ setupEpubObserver() {
         parentGroups.get(parent).push(node);
       });
 
-      console.log('[highlights] injecting', excerpts.length, 'excerpt(s) into', parentGroups.size, 'parent group(s)');
+      // Deduplicate excerpts: group by CFI (or by text if no CFI), keep one highlight per unique position
+      const seenKeys = new Set();
+      const uniqueExcerpts = [];
+      for (const ex of excerpts) {
+        const key = (ex.cfi || '__text__:' + ex.excerpt) ;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          uniqueExcerpts.push(ex);
+        }
+      }
 
       let anyWrapped = false;
+      const wrappedCfiKeys = new Set();
       for (const [parent, textNodes] of parentGroups) {
         const fullText = textNodes.map(n => n.textContent).join('');
         const normalizedFull = self.normalizeForMatch(fullText);
 
-        for (const { excerpt, color } of excerpts) {
+        for (const { excerpt, color, cfi } of uniqueExcerpts) {
           const normExcerpt = self.normalizeForMatch(excerpt);
           if (!normExcerpt) continue;
 
-          let idx = 0;
-          while ((idx = normalizedFull.indexOf(normExcerpt, idx)) !== -1) {
-            const end = idx + normExcerpt.length;
-            const wrapped = self.wrapTextRange(parent, textNodes, idx, end, excerpt, color);
-            if (wrapped) {
-              anyWrapped = true;
-              console.log('[highlights] wrapped excerpt:', excerpt.substring(0, 50));
-              textNodes.length = 0;
-              textNodes.push(...collectTextNodes(parent));
-              if (!textNodes.length) textNodes.push(...collectTextNodesRecursive(parent));
-              const newFull = textNodes.map(n => n.textContent).join('');
-              // After wrapping, the excerpt text is still there inside the highlight span.
-              // Skip past it to avoid re-matching.
-              idx = end + excerpt.length;
-            } else {
-              idx = end;
+          if (cfi) {
+            if (wrappedCfiKeys.has(cfi)) continue;
+            const offsets = self.parseCfiRangeOffsets(cfi);
+            const targetPos = offsets ? offsets.startOffset : null;
+
+            // Collect all occurrences in this parent group
+            const occurrences = [];
+            let scanIdx = 0;
+            while ((scanIdx = normalizedFull.indexOf(normExcerpt, scanIdx)) !== -1) {
+              const rawPos = self.getRawTextPosition(textNodes, scanIdx);
+              occurrences.push({
+                normIdx: scanIdx,
+                normEnd: scanIdx + normExcerpt.length,
+                rawPos: rawPos,
+              });
+              scanIdx = scanIdx + normExcerpt.length;
+            }
+
+            let chosenOcc = null;
+            if (targetPos !== null && occurrences.length > 1) {
+              // Multiple occurrences: pick the one closest to the CFI offset
+              let bestDist = Infinity;
+              for (const occ of occurrences) {
+                const dist = Math.abs(occ.rawPos - targetPos);
+                if (dist < bestDist) {
+                  bestDist = dist;
+                  chosenOcc = occ;
+                }
+              }
+            } else if (occurrences.length > 0) {
+              // Single occurrence or no valid target: use first
+              chosenOcc = occurrences[0];
+            }
+
+            if (chosenOcc) {
+              const wrapped = self.wrapTextRange(parent, textNodes, chosenOcc.normIdx, chosenOcc.normEnd, excerpt, color);
+              if (wrapped) {
+                anyWrapped = true;
+                wrappedCfiKeys.add(cfi);
+
+                textNodes.length = 0;
+                textNodes.push(...collectTextNodes(parent));
+                if (!textNodes.length) textNodes.push(...collectTextNodesRecursive(parent));
+              }
+            }
+          } else {
+            // No CFI: text matching fallback (wrap all occurrences)
+            let idx = 0;
+            while ((idx = normalizedFull.indexOf(normExcerpt, idx)) !== -1) {
+              const end = idx + normExcerpt.length;
+              const wrapped = self.wrapTextRange(parent, textNodes, idx, end, excerpt, color);
+              if (wrapped) {
+                anyWrapped = true;
+
+                textNodes.length = 0;
+                textNodes.push(...collectTextNodes(parent));
+                if (!textNodes.length) textNodes.push(...collectTextNodesRecursive(parent));
+                const newFull = textNodes.map(n => n.textContent).join('');
+                idx = end + excerpt.length;
+              } else {
+                idx = end;
+              }
             }
           }
         }
       }
+
+      // Fallback: try matching across all text nodes for CFI'd excerpts not yet wrapped
+      for (const { excerpt, color, cfi } of uniqueExcerpts) {
+        if (!cfi || wrappedCfiKeys.has(cfi)) continue;
+        const normExcerpt = self.normalizeForMatch(excerpt);
+        if (!normExcerpt) continue;
+        const allFull = allTextNodes.map(n => n.textContent).join('');
+        const allNorm = self.normalizeForMatch(allFull);
+        let scanIdx = 0;
+        const allOcc = [];
+        while ((scanIdx = allNorm.indexOf(normExcerpt, scanIdx)) !== -1) {
+          const rawPos = self.getRawTextPosition(allTextNodes, scanIdx);
+          allOcc.push({ normIdx: scanIdx, normEnd: scanIdx + normExcerpt.length, rawPos: rawPos });
+          scanIdx += normExcerpt.length;
+        }
+        if (!allOcc.length) continue;
+        const aOffsets = self.parseCfiRangeOffsets(cfi);
+        const aTarget = aOffsets ? aOffsets.startOffset : null;
+        let aChosen = null;
+        if (aTarget !== null && allOcc.length > 1) {
+          let bestD = Infinity;
+          for (const o of allOcc) { const d = Math.abs(o.rawPos - aTarget); if (d < bestD) { bestD = d; aChosen = o; } }
+        } else { aChosen = allOcc[0]; }
+        if (aChosen) {
+          const wrapped = self.wrapTextRange(contentRoot, allTextNodes, aChosen.normIdx, aChosen.normEnd, excerpt, color);
+          if (wrapped) {
+            anyWrapped = true;
+            wrappedCfiKeys.add(cfi);
+
+            allTextNodes.length = 0;
+            allTextNodes.push(...collectTextNodes(contentRoot));
+            if (!allTextNodes.length) allTextNodes.push(...collectTextNodesRecursive(contentRoot));
+          }
+        }
+      }
+
       return anyWrapped;
     } catch (e) {
       console.error('[highlights] injectTextHighlights error:', e);
@@ -2131,21 +2443,21 @@ setupEpubObserver() {
     }
   },
 
-  cfiStartPoint(cfi) {
-    if (!cfi) return cfi;
-    // Range CFI: epubcfi(/6/4!/4/2/2,/6/4!/4/2/1100)
-    // The epubcfi() wrapper is at depth 1, so the range separator comma is at depth 1
-    let depth = 0;
-    for (let i = 0; i < cfi.length; i++) {
-      const ch = cfi[i];
-      if (ch === '[' || ch === '(') depth++;
-      if (ch === ']' || ch === ')') depth--;
-      if (ch === ',' && depth === 1) {
-        return cfi.substring(0, i) + ')';
-      }
-    }
-    return cfi;
-  },
+   cfiStartPoint(cfi) {
+     if (!cfi) return cfi;
+     // Range CFI: epubcfi(/6/4!/4/2/2,/6/4!/4/2/1100)
+     // The epubcfi() wrapper is at depth 1, so the range separator comma is at depth 1
+     let depth = 0;
+     for (let i = 0; i < cfi.length; i++) {
+       const ch = cfi[i];
+       if (ch === '[' || ch === '(') depth++;
+       if (ch === ']' || ch === ')') depth--;
+       if (ch === ',' && depth === 1) {
+         return cfi.substring(0, i) + ')';
+       }
+     }
+     return cfi;
+   },
 
   cfiToChapterHref(cfi) {
     if (!cfi) return null;
@@ -2181,26 +2493,31 @@ setupEpubObserver() {
   // The iframe passes the selected text and the range's bounding rect (relative
   // to the iframe's viewport), plus the iframe's own getBoundingClientRect.
   // This method extracts the CFI from the iframe's live selection and shows the toolbar.
-  handleIframeSelection(text, rect, iframeRect) {
+  handleIframeSelection(text, rect, iframeRect, cfi) {
     try {
-      // Extract CFI from the iframe's current selection
       this.selectedCfi = null;
-      const iframes = this.dom.epubReader.querySelectorAll('iframe');
-      for (const iframe of iframes) {
-        try {
-          const sel = iframe.contentWindow.getSelection();
-          if (sel && !sel.isCollapsed && sel.toString().trim() === text) {
-            const range = sel.getRangeAt(0);
-            if (this.epub && this.epub.cfiFromRange) {
-              this.selectedCfi = this.epub.cfiFromRange(range);
+      if (cfi && typeof cfi === 'string') {
+        this.selectedCfi = cfi;
+      } else {
+        const iframes = this.dom.epubReader.querySelectorAll('iframe');
+        for (const iframe of iframes) {
+          try {
+            const sel = iframe.contentWindow.getSelection();
+            if (sel && !sel.isCollapsed && sel.toString().trim() === text) {
+              const range = sel.getRangeAt(0);
+              if (this.epub && this.epub.cfiFromRange) {
+                const result = this.epub.cfiFromRange(range);
+                if (result && typeof result === 'string') {
+                  this.selectedCfi = result;
+                }
+              }
+              break;
             }
-            break;
-          }
-        } catch {}
+          } catch {}
+        }
       }
-      this._selectedText = text;
-      // Pass the pre-captured rect (iframe-relative) and iframe offset
-      this.showSelectionToolbar(null, null, text, rect, iframeRect || { left: 0, top: 0 });
+      this._selectedText = text.length > 500 ? text.substring(0, 500) : text;
+      this.showSelectionToolbar(null, null, this._selectedText, rect, iframeRect || { left: 0, top: 0 });
     } catch (e) {
       console.warn('[selection] handleIframeSelection error:', e);
     }
@@ -2250,12 +2567,12 @@ setupEpubObserver() {
     const toolbar = document.createElement('div');
     toolbar.className = 'selection-toolbar';
 
+    const excerpt = safeText.substring(0, 60) + (safeText.length > 60 ? '...' : '');
+
     if (isMobile) {
-      // On mobile: fixed bottom bar for reliable access
-      // This avoids conflicts with the browser's native selection menu
-      toolbar.classList.add('mobile-bottom-bar');
+      toolbar.classList.add('floating-mobile');
       toolbar.innerHTML = `
-        <span class="toolbar-excerpt">${safeText.substring(0, 60)}${safeText.length > 60 ? '...' : ''}</span>
+        <span class="toolbar-excerpt">${excerpt}</span>
         <button id="annotate-btn">
           <svg width="16" height="16" viewBox="0 0 14 14" fill="none"><path d="M10 1.5C10 1.5 10 1 10.5 1C11 1 11 1.5 11 1.5L12.5 3L7 8.5L4 9L3.5 6L9 1.5Z" fill="currentColor"/><path d="M3 11C3 11 2 12.5 4 12.5C6 12.5 5 11 5 11" fill="currentColor"/></svg>
           Annotate
@@ -2265,25 +2582,6 @@ setupEpubObserver() {
         </button>
       `;
     } else {
-      // Desktop: floating toolbar near selection
-      const toolbarWidth = 140;
-      const safeLeft = parseFloat(getComputedStyle(document.body).paddingLeft) || 0;
-      const safeRight = parseFloat(getComputedStyle(document.body).paddingRight) || 0;
-      let left = rect.left + rect.width / 2 - toolbarWidth / 2;
-      left = Math.max(safeLeft + 4, Math.min(left, window.innerWidth - toolbarWidth - safeRight - 4));
-      toolbar.style.left = `${left}px`;
-
-      const safeTop = parseFloat(getComputedStyle(document.body).paddingTop) || 0;
-      // CSS transform: translateY(-100%) shifts the toolbar up by its own height,
-      // so position the toolbar's top-edge just above the selection; the transform
-      // will shift the entire toolbar upward from there.
-      let top = rect.top - 8;
-      if (top <= safeTop + 4) {
-        toolbar.style.top = `${rect.bottom + 8}px`;
-        toolbar.style.transform = 'none';
-      } else {
-        toolbar.style.top = `${top}px`;
-      }
       toolbar.innerHTML = `
         <button id="annotate-btn">
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M10 1.5C10 1.5 10 1 10.5 1C11 1 11 1.5 11 1.5L12.5 3L7 8.5L4 9L3.5 6L9 1.5Z" fill="currentColor"/><path d="M3 11C3 11 2 12.5 4 12.5C6 12.5 5 11 5 11" fill="currentColor"/></svg>
@@ -2294,6 +2592,27 @@ setupEpubObserver() {
       `;
     }
 
+    // Floating position: above selection with translateY(-100%), or below if no room
+    const toolbarHeight = isMobile ? 52 : 44;
+    let top = rect.top - 8;
+    if (top - toolbarHeight < 8) {
+      top = rect.bottom + 8;
+      toolbar.style.transform = 'none';
+    }
+    toolbar.style.top = top + 'px';
+
+    // Centered on selection, clamped to viewport
+    if (isMobile) {
+      const pad = 8;
+      toolbar.style.left = pad + 'px';
+      toolbar.style.right = pad + 'px';
+    } else {
+      const toolbarWidth = 200;
+      let left = rect.left + rect.width / 2 - toolbarWidth / 2;
+      left = Math.max(8, Math.min(left, window.innerWidth - toolbarWidth - 8));
+      toolbar.style.left = left + 'px';
+    }
+
     document.body.appendChild(toolbar);
 
     const annotateBtn = toolbar.querySelector('#annotate-btn');
@@ -2302,15 +2621,12 @@ setupEpubObserver() {
     // Store text reference on App for reliable access in modal
     this._selectedText = text;
 
-    // Use pointerdown for unified mouse + touch handling, avoiding click/touchend conflicts
+    // Use click for reliable mobile + desktop button activation
     if (annotateBtn) {
-      annotateBtn.addEventListener('pointerdown', (e) => {
-        e.preventDefault();
+      annotateBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         toolbar.remove();
-        // Safely clear selection (may be stale on mobile)
         try { if (selection && selection.removeAllRanges) selection.removeAllRanges(); } catch {}
-        // Also try to clear current selection in iframe
         try { if (contentWin && contentWin.getSelection && contentWin.getSelection().isCollapsed === false) contentWin.getSelection().removeAllRanges(); } catch {}
         const selText = this._selectedText || text;
         this.openRecordModal(selText, null, this.selectedCfi);
@@ -2318,49 +2634,38 @@ setupEpubObserver() {
     }
 
     if (dismissBtn) {
-      dismissBtn.addEventListener('pointerdown', (e) => {
-        e.preventDefault();
+      dismissBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         toolbar.remove();
         try { if (selection && selection.removeAllRanges) selection.removeAllRanges(); } catch {}
         try { if (contentWin && contentWin.getSelection && contentWin.getSelection().isCollapsed === false) contentWin.getSelection().removeAllRanges(); } catch {}
+        try {
+          const iframes = document.querySelectorAll('#epub-reader iframe');
+          for (const iframe of iframes) {
+            try {
+              const isel = iframe.contentWindow.getSelection();
+              if (isel && !isel.isCollapsed) isel.removeAllRanges();
+            } catch {}
+          }
+        } catch {}
       });
     }
 
     // Auto-dismiss on outside tap — delayed to avoid conflict with selection touchend
-    if (!isMobile) {
-      const dismissHandler = (e) => {
-        if (!toolbar.contains(e.target)) {
-          toolbar.remove();
-          document.removeEventListener('pointerdown', dismissHandler);
-        }
-      };
-      setTimeout(() => {
-        document.addEventListener('pointerdown', dismissHandler);
-      }, 500);
-    }
+    const dismissHandler = (e) => {
+      if (toolbar.parentNode && !toolbar.contains(e.target)) {
+        toolbar.remove();
+        document.removeEventListener('pointerdown', dismissHandler);
+      }
+    };
+    setTimeout(() => {
+      document.addEventListener('pointerdown', dismissHandler);
+    }, 500);
+  },
 
-    // On mobile, dismiss toolbar on significant viewport changes (keyboard, orientation)
-    if (isMobile) {
-      let resizeTimeout = null;
-      const lastHeight = window.innerHeight;
-      const resizeCheck = () => {
-        clearTimeout(resizeTimeout);
-        resizeTimeout = setTimeout(() => {
-          const diff = Math.abs(window.innerHeight - lastHeight);
-          if (diff > 80 && toolbar.parentNode) {
-            toolbar.remove();
-            window.removeEventListener('resize', resizeCheck);
-          }
-        }, 150);
-      };
-      window.addEventListener('resize', resizeCheck);
-      const origRemove = toolbar.remove.bind(toolbar);
-      toolbar.remove = () => {
-        window.removeEventListener('resize', resizeCheck);
-        origRemove();
-      };
-    }
+  dismissSelectionToolbar() {
+    const existing = document.querySelector('.selection-toolbar');
+    if (existing) existing.remove();
   },
 
   async prevChapter() {
@@ -2377,6 +2682,41 @@ setupEpubObserver() {
         await this.rendition.next();
       } catch {}
     }
+  },
+
+  startChapterHold(e, direction) {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    this.stopChapterHold();
+    this._chapterHoldDirection = direction;
+    this._chapterHoldBusy = false;
+
+    const trigger = () => {
+      if (!this._chapterHoldBusy) {
+        this._chapterHoldBusy = true;
+        this[direction === 'prev' ? 'prevChapter' : 'nextChapter']().finally(() => {
+          this._chapterHoldBusy = false;
+        });
+      }
+    };
+
+    trigger();
+
+    this._chapterHoldTimeout = setTimeout(() => {
+      this._chapterHoldTimer = setInterval(trigger, 50);
+    }, 400);
+  },
+
+  stopChapterHold() {
+    if (this._chapterHoldTimeout) {
+      clearTimeout(this._chapterHoldTimeout);
+      this._chapterHoldTimeout = null;
+    }
+    if (this._chapterHoldTimer) {
+      clearInterval(this._chapterHoldTimer);
+      this._chapterHoldTimer = null;
+    }
+    this._chapterHoldBusy = false;
   },
 
   refreshLocation() {
@@ -2466,6 +2806,26 @@ setupEpubObserver() {
     return null;
   },
 
+  // Immediately persist progress for the current book (not debounced).
+  // Call this before switching books so the pending save isn't lost.
+  async saveProgressNow() {
+    if (!this.currentBookId || !this.totalLocations) return;
+    clearTimeout(this.progressSaveTimer);
+    try {
+      await API.saveProgress(
+        this.currentBookId,
+        this.currentChapter,
+        this._currentCfi || null,
+        this.currentLocationValue,
+        this.totalLocations
+      );
+      const savePct = this.totalLocations > 0 ? this.currentLocationValue / this.totalLocations : 0;
+      this.lastSavedLocation = savePct;
+    } catch (err) {
+      console.error('Failed to save progress:', err);
+    }
+  },
+
   updateBookProgressInList() {
     // Refresh progress visually in the book list without full reload
     document.querySelectorAll('.book-item').forEach((el) => {
@@ -2517,74 +2877,125 @@ setupEpubObserver() {
     }
   },
 
- renderScrollbarMarkers() {
-    if (!this.dom.scrollbarMarkers || !this.spineItems.length) return;
+renderScrollbarMarkers() {
+      if (!this.dom.scrollbarMarkers || !this.spineItems.length) return;
 
-    this.dom.scrollbarMarkers.innerHTML = '';
+      this.dom.scrollbarMarkers.innerHTML = '';
 
-    const locationsApi = this.epub?.locations?.locationFromCfi;
-    const totalLocs = this.totalLocations || 1;
+      const totalLocs = this.totalLocations || 1;
+      const thumbWidthPct = this.getThumbWidthPct();
+      const maxPct = 100 - thumbWidthPct;
 
-    this.allBookAnnotations.forEach((a) => {
-      let pos = null;
-      // Try CFI-based position first — only reliable when the CFI was captured
-      // after locations.generate() modified the DOM.
-      if (a.css_selector && locationsApi) {
-         try {
-           const pointCfi = this.cfiStartPoint(a.css_selector);
-           const loc = locationsApi(pointCfi);
-          if (loc != null && loc >= 0) {
-            pos = (loc / totalLocs) * 100;
+      this.allBookAnnotations.forEach((a) => {
+        let locIdx = null;
+
+        // Use stored location_index (captured at save time) as the primary source
+        if (a.location_index != null && a.location_index >= 0) {
+          locIdx = a.location_index;
+        }
+
+        // Fallback: try CFI-based position
+        if (locIdx == null && a.css_selector) {
+          const locationsApi = this.epub?.locations?.locationFromCfi;
+          if (locationsApi) {
+            try {
+              const pointCfi = this.cfiStartPoint(a.css_selector);
+              const loc = locationsApi(pointCfi);
+              if (loc != null && loc >= 0) {
+                locIdx = loc;
+              }
+            } catch {}
           }
-        } catch {}
-      }
-      // Fallback: use chapter href from the CFI itself (more accurate than
-      // a.chapter_href which may be stale if the annotation predates the current
-      // spine map). If that also fails, fall back to a.chapter_href directly.
-      if (pos == null) {
-        const chapterFromCfi = a.css_selector ? this.cfiToChapterHref(a.css_selector) : null;
-        const href = chapterFromCfi || a.chapter_href;
-        pos = this.getChapterPosition(href);
-      }
-     if (pos == null) return;
+        }
 
-       const marker = document.createElement('div');
-       marker.className = 'scrollbar-marker';
-       marker.style.left = `${pos}%`;
-      marker.style.backgroundColor = a.user_color;
-      const parts = [];
-      if (a.audio_path) parts.push('voice');
-      else parts.push('text');
-      marker.title = `${a.user_name}: ${parts.join(', ')} — ${a.text_excerpt ? a.text_excerpt.substring(0, 80) + (a.text_excerpt.length > 80 ? '…' : '') : ''}`;
-      marker.addEventListener('click', (e) => {
+        // Fallback: chapter-level estimate
+        if (locIdx == null) {
+          const chapterHref = a.chapter_href || (a.css_selector ? this.cfiToChapterHref(a.css_selector) : null);
+          const spineIdx = chapterHref ? this.spineMap[chapterHref] : null;
+          if (spineIdx != null && this.spineItems.length > 0) {
+            locIdx = Math.round(((spineIdx + 0.5) / this.spineItems.length) * (totalLocs - 1));
+          }
+        }
+
+        if (locIdx == null) return;
+
+        // Position marker center at the thumb's center for the same content position.
+        const ratio = locIdx / totalLocs;
+        const pos = ratio * maxPct + thumbWidthPct / 2;
+
+        const marker = document.createElement('div');
+        marker.className = 'scrollbar-marker';
+        marker.style.left = `${pos}%`;
+        marker.style.backgroundColor = a.user_color;
+        const parts = [];
+        if (a.audio_path) parts.push('voice');
+        else parts.push('text');
+        marker.title = `${a.user_name}: ${parts.join(', ')} — ${a.text_excerpt ? a.text_excerpt.substring(0, 80) + (a.text_excerpt.length > 80 ? '…' : '') : ''}`;
+        marker.addEventListener('click', async (e) => {
           e.stopPropagation();
           const chapterHref = a.chapter_href || (a.css_selector ? this.cfiToChapterHref(a.css_selector) : null);
           if (!chapterHref) return;
 
-          const spineIdx = this.spineMap[chapterHref];
-          let estimatedLoc = null;
-          if (spineIdx != null && this.spineItems.length > 0) {
-            estimatedLoc = Math.round(((spineIdx + 0.3) / this.spineItems.length) * (totalLocs - 1));
-            this.currentLocationIndex = estimatedLoc;
-            this.currentLocationValue = estimatedLoc;
-            this._lastTargetLocation = estimatedLoc;
-          }
-          this._skipNextRelocated = true;
-          this._markerTargetLocation = estimatedLoc;
+          const targetLoc = locIdx;
+          this.currentLocationIndex = targetLoc;
+          this.currentLocationValue = targetLoc;
+          this._lastTargetLocation = targetLoc;
+           this._markerTargetLocation = targetLoc;
           this._navigatingFromMarker = true;
           this._markerTargetExcerpt = a.text_excerpt || null;
 
-          // Navigate to the chapter, not the CFI. CFIs become stale once
-          // highlights wrap text in <span> elements, so rendition.display(cfi)
-          // fails silently or lands on the chapter start. Instead, navigate to
-          // the chapter and let the relocated handler's scroll-to-excerpt logic
-          // find the annotation on the page.
-          // Reset highlightsRenderedChapter so highlights re-render (even if
-          // this chapter was already visited), triggering scroll-to-excerpt.
           this.highlightsRenderedChapter = null;
-          this.rendition?.display(chapterHref);
+
+          // Step 1: navigate to the approximate position using the location map
+          const locList = this.epub?.locations?._locations;
+          const locCfi = (locList && targetLoc >= 0 && targetLoc < locList.length) ? locList[targetLoc] : null;
+          const step1 = locCfi || chapterHref;
+          this._skipRelocatedCount++;
+          await this.rendition?.display(step1);
+
+          // Step 2: jump to the exact annotation CFI within the now-loaded chapter
+          const exactCfi = a.css_selector ? this.cfiStartPoint(a.css_selector) : null;
+          if (exactCfi) {
+            this._markerTargetLocation = targetLoc;
+            this._navigatingFromMarker = true;
+            await this.rendition?.display(exactCfi);
+          }
+
           this.updateScrollbarThumb();
           this.dom.scrollbarTrack.focus({ preventScroll: true });
+
+          // Poll for highlight to appear and scroll to it
+          const targetExcerpt = (a.text_excerpt || '').replace(/\s+/g, ' ').trim();
+          if (!targetExcerpt) return;
+          const self = this;
+          let attempt = 0;
+          const maxAttempts = 20;
+          const tryScroll = () => {
+            attempt++;
+            try {
+              const doc = self.rendition?.getDocument?.();
+              if (!doc) {
+                if (attempt < maxAttempts) setTimeout(tryScroll, 100);
+                return;
+              }
+              const highlights = doc.querySelectorAll('.epub-highlight');
+              for (const hl of highlights) {
+                const normHl = hl.textContent.replace(/\s+/g, ' ').trim();
+                if (normHl.includes(targetExcerpt) || targetExcerpt.includes(normHl)) {
+                  const rect = hl.getBoundingClientRect();
+                  const win = doc.defaultView;
+                  if (win && win.scrollTo) {
+                    win.scrollTo({ top: win.scrollY + rect.top - (win.innerHeight || rect.height) / 2, behavior: 'smooth' });
+                  } else {
+                    hl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  }
+                  return;
+                }
+              }
+            } catch {}
+            if (attempt < maxAttempts) setTimeout(tryScroll, 100);
+          };
+          setTimeout(tryScroll, 300);
         });
       this.dom.scrollbarMarkers.appendChild(marker);
     });
@@ -2640,6 +3051,7 @@ setupEpubObserver() {
     let isDragging = false;
     let rafId = null;
     let lastClientX = null;
+    let initialClientX = null;
     let lastNavLocation = -1;
     let cachedTrackRect = null;
     let cachedThumbWidthPct = 8;
@@ -2675,50 +3087,48 @@ setupEpubObserver() {
         getTrackRect();
       }
 
-      if (now - lastNavTime >= NAV_THROTTLE) {
-         const targetLocation = this.totalLocations > 1
-           ? Math.round(ratio * (this.totalLocations - 1))
-           : 0;
-         if (targetLocation !== lastNavLocation) {
-           lastNavLocation = targetLocation;
-           lastNavTime = now;
-           this._lastTargetLocation = targetLocation;
-           this.currentLocationIndex = targetLocation;
-           this.currentLocationValue = targetLocation;
+        if (now - lastNavTime >= NAV_THROTTLE) {
+           const targetLocation = this.totalLocations > 1
+             ? Math.round(ratio * (this.totalLocations - 1))
+             : 0;
+           if (targetLocation !== lastNavLocation) {
+             lastNavLocation = targetLocation;
+             lastNavTime = now;
+             this._lastTargetLocation = targetLocation;
+             this.currentLocationIndex = targetLocation;
+             this.currentLocationValue = targetLocation;
 
-           // Use chapter-level navigation during drag. CFI-based navigation
-           // throws IndexSizeError when highlights have modified the DOM,
-           // making pre-generated CFIs stale. rendition.display() queues
-           // asynchronously so try/catch can't suppress the error.
-           if (this.spineItems && this.spineItems.length > 0) {
-             const spineIdx = Math.min(
-               Math.floor(ratio * this.spineItems.length),
-               this.spineItems.length - 1
-             );
-             if (this.spineItems[spineIdx]) {
-               this.rendition?.display(this.spineItems[spineIdx].href);
+             // Spine-based chapter navigation — lightweight, no CFI resolution needed
+             if (this.spineItems && this.spineItems.length > 0) {
+               const spineIdx = Math.min(
+                 Math.floor(ratio * this.spineItems.length),
+                 this.spineItems.length - 1
+               );
+               if (this.spineItems[spineIdx]) {
+                 this.rendition?.display(this.spineItems[spineIdx].href)?.catch(() => {});
+               }
              }
            }
          }
-       }
 
        rafId = requestAnimationFrame(dragLoop);
     };
 
-    const startDrag = (clientX) => {
-      isDragging = true;
-      this._scrollbarDragging = true;
-      this.dom.scrollbarThumb.classList.add('dragging');
-      // Ensure the track receives focus so arrow keys work after interaction
-      this.dom.scrollbarTrack.focus({ preventScroll: true });
-      lastClientX = clientX;
-      lastNavLocation = -1;
-      lastNavTime = 0; // Force first navigation call
-      lastRectRefresh = performance.now();
-      getTrackRect();
-      cachedThumbWidthPct = this.getThumbWidthPct();
-      rafId = requestAnimationFrame(dragLoop);
-    };
+     const startDrag = (clientX) => {
+        isDragging = true;
+        this._scrollbarDragging = true;
+        this.dom.scrollbarThumb.classList.add('dragging');
+        // Ensure the track receives focus so arrow keys work after interaction
+        this.dom.scrollbarTrack.focus({ preventScroll: true });
+        lastClientX = clientX;
+        initialClientX = clientX;
+        lastNavLocation = -1;
+        lastNavTime = performance.now() - NAV_THROTTLE; // Don't navigate until a frame passes
+        lastRectRefresh = performance.now();
+        getTrackRect();
+        cachedThumbWidthPct = this.getThumbWidthPct();
+        // Don't start RAF here — waits for first mousemove/touchmove so taps skip the drag loop
+      };
 
     const onThumbMouseDown = (e) => {
       e.preventDefault();
@@ -2732,106 +3142,145 @@ setupEpubObserver() {
       startDrag(e.touches[0].clientX);
     };
 
-   const onTrackClick = (e) => {
-       if (e.target === this.dom.scrollbarThumb || e.target.closest('.scrollbar-marker')) return;
-       if (this._hadTrackTouch) {
-         this._hadTrackTouch = false;
-         return;
-       }
-       // Skip click that fires after a drag release — endDrag already navigated
+    const onTrackClick = (e) => {
+        if (e.target === this.dom.scrollbarThumb || e.target.closest('.scrollbar-marker')) return;
+        // Skip click that fires after a drag release — endDrag already navigated
        if (this._skipNextTrackClick) {
          this._skipNextTrackClick = false;
          return;
        }
-       this._skipNextRelocated = true;
+       this._skipRelocatedCount++;
 
-      const rect = getTrackRect();
+       const rect = getTrackRect();
       const thumbWidthPct = this.getThumbWidthPct();
      const clickRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
        const centeredRatio = (clickRatio - thumbWidthPct / 200) * 100 / (100 - thumbWidthPct);
         const ratio = Math.max(0, Math.min(1, centeredRatio));
 
-      const targetLocation = this.totalLocations > 1
-        ? Math.round(ratio * (this.totalLocations - 1))
-        : 0;
-      this._lastTargetLocation = targetLocation;
-      this.currentLocationIndex = targetLocation;
-      this.currentLocationValue = targetLocation;
+       const targetLocation = this.totalLocations > 1
+         ? Math.round(ratio * (this.totalLocations - 1))
+         : 0;
+       this._lastTargetLocation = targetLocation;
+       this.currentLocationIndex = targetLocation;
+       this.currentLocationValue = targetLocation;
 
-      const list = this.epub?.locations?._locations;
-      if (list && list.length > 0) {
-        const idx = Math.min(Math.round(ratio * (list.length - 1)), list.length - 1);
-        const cfi = list[idx];
-        if (cfi) {
-          this.rendition?.display(cfi);
-        }
-      } else if (this.spineItems && this.spineItems.length > 0) {
-        const spineIdx = Math.min(
-          Math.floor(ratio * this.spineItems.length),
-          this.spineItems.length - 1
-        );
-        if (this.spineItems[spineIdx]) {
-          this.rendition?.display(this.spineItems[spineIdx].href);
-        }
-      }
-      this.setThumbPosition(ratio * (100 - thumbWidthPct));
+       // On click/tap: use CFI-based navigation for precise inside-chapter positioning
+       const locList = this.epub?.locations?._locations;
+       if (locList && locList.length > 0) {
+         const idx = Math.min(Math.round(ratio * (locList.length - 1)), locList.length - 1);
+         const cfi = locList[idx];
+         if (cfi) {
+           this.rendition?.display(cfi);
+         }
+       } else if (this.spineItems && this.spineItems.length > 0) {
+         const spineIdx = Math.min(
+           Math.floor(ratio * this.spineItems.length),
+           this.spineItems.length - 1
+         );
+         if (this.spineItems[spineIdx]) {
+           this.rendition?.display(this.spineItems[spineIdx].href)?.catch(() => {});
+         }
+       }
+       this.setThumbPosition(ratio * (100 - thumbWidthPct));
       // Ensure the track has focus so arrow keys work after clicking
       this.dom.scrollbarTrack.focus({ preventScroll: true });
     };
 
-    const onTrackTouchStart = (e) => {
-      if (e.target === this.dom.scrollbarThumb || e.target.closest('.scrollbar-marker')) return;
-      e.preventDefault();
-      this._hadTrackTouch = true;
-      startDrag(e.touches[0].clientX);
-    };
+     const onTrackTouchMove = (e) => {
+       // If user moves far enough on the track, transition to drag mode
+       const dx = Math.abs(e.touches[0].clientX - this._trackTouchStartX);
+       const dy = Math.abs(e.touches[0].clientY - this._trackTouchStartY);
+       if (dx > 8 || dy > 8) {
+         this.dom.scrollbarTrack.removeEventListener('touchmove', onTrackTouchMove);
+         startDrag(this._trackTouchStartX);
+         lastClientX = e.touches[0].clientX;
+         if (!rafId) rafId = requestAnimationFrame(dragLoop);
+       }
+     };
+
+     const onTrackTouchStart = (e) => {
+       if (e.target === this.dom.scrollbarThumb || e.target.closest('.scrollbar-marker')) return;
+       this._trackTouchStartX = e.touches[0].clientX;
+       this._trackTouchStartY = e.touches[0].clientY;
+       this.dom.scrollbarTrack.addEventListener('touchmove', onTrackTouchMove, { passive: false });
+     };
 
     const onMouseMove = (e) => {
       if (!isDragging) return;
+      if (!rafId) rafId = requestAnimationFrame(dragLoop);
       lastClientX = e.clientX;
     };
 
     const onTouchMoveScoped = (e) => {
       if (!isDragging) return;
       e.preventDefault();
+      if (!rafId) rafId = requestAnimationFrame(dragLoop);
       lastClientX = e.touches[0].clientX;
     };
 
-   const endDrag = (finalClientX) => {
-       if (!isDragging) return;
-       isDragging = false;
-       this.dom.scrollbarThumb.classList.remove('dragging');
-       this._skipNextRelocated = true;
-       // Flag so onTrackClick (fired by browser-synthesized click after release)
-       // doesn't trigger a second rendition.display() that races with this one
-       this._skipNextTrackClick = true;
-       requestAnimationFrame(() => { this._skipNextTrackClick = false; });
+  const endDrag = (finalClientX) => {
+         if (!isDragging) return;
+         isDragging = false;
+        this.dom.scrollbarThumb.classList.remove('dragging');
+        // Flag so onTrackClick (fired by browser-synthesized click after release)
+        // doesn't trigger a second rendition.display() that races with this one
+        this._skipNextTrackClick = true;
+        requestAnimationFrame(() => { this._skipNextTrackClick = false; });
 
-       if (rafId) {
-         cancelAnimationFrame(rafId);
-         rafId = null;
-       }
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
 
-       // Final position flush: use actual release position (more accurate than last mousemove)
-       const releaseX = finalClientX != null ? finalClientX : lastClientX;
-       if (releaseX != null) {
-         // Refresh track rect in case layout shifted during the drag
-         getTrackRect();
-         const ratio = clientXToRatio(releaseX);
-         const maxLeft = 100 - cachedThumbWidthPct;
-         const clampedLeft = Math.min(maxLeft, Math.max(0, ratio * maxLeft));
-         this.dom.scrollbarThumb.style.left = clampedLeft + '%';
-       }
+        // Final position flush: use actual release position (more accurate than last mousemove)
+        const releaseX = finalClientX != null ? finalClientX : lastClientX;
+        if (releaseX != null) {
+          // Refresh track rect in case layout shifted during the drag
+          getTrackRect();
+          const ratio = clientXToRatio(releaseX);
+          const maxLeft = 100 - cachedThumbWidthPct;
+          const clampedLeft = Math.min(maxLeft, Math.max(0, ratio * maxLeft));
+          this.dom.scrollbarThumb.style.left = clampedLeft + '%';
 
-       this._scrollbarDragging = false;
+           // Detect tap vs drag
+           const tapThreshold = 10;
+           const moved = initialClientX != null ? Math.abs(releaseX - initialClientX) : Infinity;
+           const isTap = moved <= tapThreshold;
 
-       // Don't call refreshLocation here — it would overwrite currentLocationIndex
-       // with the CFI-derived position, which can differ from the drag target.
-       // This caused arrow keys to navigate from the wrong position (backward-only
-       // feel) because the index was reset to where epub.js landed, not where
-       // the user dragged to. The relocated handler (with _skipNextRelocated)
-       // already handles settling the thumb correctly.
-     };
+           this._lastTargetLocation = this.totalLocations > 1
+             ? Math.round(navRatio * (this.totalLocations - 1))
+             : 0;
+           this.currentLocationIndex = this._lastTargetLocation;
+           this.currentLocationValue = this._lastTargetLocation;
+
+            // Taps use CFI-based granular navigation (like desktop clicks);
+            // drags use spine-based chapter navigation to avoid freezing.
+            if (isTap) {
+              const locList = this.epub?.locations?._locations;
+              if (locList && locList.length > 0) {
+                const idx = Math.min(Math.round(navRatio * (locList.length - 1)), locList.length - 1);
+                const cfi = locList[idx];
+                if (cfi) {
+                  this.rendition?.display(cfi);
+                }
+              } else if (this.spineItems && this.spineItems.length > 0) {
+                const spineIdx = Math.min(Math.floor(navRatio * this.spineItems.length), this.spineItems.length - 1);
+                if (this.spineItems[spineIdx]) {
+                  this.rendition?.display(this.spineItems[spineIdx].href)?.catch(() => {});
+                }
+              }
+            } else {
+              if (this.spineItems && this.spineItems.length > 0) {
+                const spineIdx = Math.min(Math.floor(navRatio * this.spineItems.length), this.spineItems.length - 1);
+                if (this.spineItems[spineIdx]) {
+                  this.rendition?.display(this.spineItems[spineIdx].href)?.catch(() => {});
+                }
+              }
+            }
+         }
+
+         this._scrollbarDragging = false;
+      };
 
     const onMouseUp = (e) => endDrag(e.clientX);
     const onTouchEnd = (e) => {
@@ -2931,14 +3380,8 @@ cleanupScrollbarDrag() {
       if (navigateLocation) {
         const locIdx = this.currentLocationIndex;
         const ratio = this.totalLocations > 0 ? locIdx / (this.totalLocations - 1) : 0;
-        this._skipNextRelocated = true;
-        if (this.epub?.locations?._locations && this.epub.locations._locations.length > 0) {
-          const idx = Math.min(Math.round(ratio * (this.epub.locations._locations.length - 1)), this.epub.locations._locations.length - 1);
-          const cfi = this.epub.locations._locations[idx];
-          if (cfi) {
-            this.rendition?.display(cfi);
-          }
-        } else if (this.spineItems.length > 0) {
+        this._skipRelocatedCount++;
+        if (this.spineItems.length > 0) {
           const spineIdx = Math.min(Math.floor(ratio * this.spineItems.length), this.spineItems.length - 1);
           if (this.spineItems[spineIdx]) {
             this.rendition?.display(this.spineItems[spineIdx].href);
@@ -3025,6 +3468,9 @@ cleanupScrollbarDrag() {
       if (data.bookId === this.currentBookId) {
         this.renderProgress(this.currentBookId);
       }
+      // Keep booksList in sync so restoreProgress reads current data
+      // when switching between books without a full page reload.
+      this.loadBooks();
     });
   },
 
@@ -3038,13 +3484,6 @@ cleanupScrollbarDrag() {
   // ── Annotations ──
   async loadAnnotations() {
     if (!this.currentBookId || !this.currentChapter) return;
-    // Only reset the render guard if the chapter actually changed.
-    // Callers that need forced re-render (SSE, save) reset it themselves.
-    const chapterKey = this.currentBookId + ':' + this.currentChapter;
-    if (this._lastLoadedChapter !== this.currentChapter) {
-      this.highlightsRenderedChapter = null;
-      this._lastLoadedChapter = this.currentChapter;
-    }
 
     try {
       const { annotations } = await API.getAnnotations(this.currentBookId, this.currentChapter);
@@ -3292,6 +3731,11 @@ cleanupScrollbarDrag() {
       if (visible === keyboardVisible) return;
       keyboardVisible = visible;
       this.dom.recordModal.classList.toggle('active-keyboard', visible);
+      if (visible && window.visualViewport) {
+        this.dom.recordModal.style.top = window.visualViewport.offsetTop + 'px';
+      } else {
+        this.dom.recordModal.style.top = '';
+      }
     };
 
     // Strategy 1: Visual Viewport API
@@ -3323,8 +3767,7 @@ cleanupScrollbarDrag() {
       }, 300);
     };
     this._keyboardBlurHandler = () => {
-      // On iOS, after keyboard dismiss, scroll the modal content back into view
-      // so the save button isn't left off-screen.
+      if (this._saving) return;
       setTimeout(() => {
         setKeyboardState(false);
         // Scroll active element into view to recover from iOS scroll offset
@@ -3375,7 +3818,9 @@ cleanupScrollbarDrag() {
 
   closeRecordModal() {
     this.dom.recordModal.classList.add('hidden');
+    this.dom.recordModal.style.top = '';
     this.cleanupKeyboardHandling();
+    this.clearIframeSelection();
     // Properly stop all media tracks to release the microphone
     if (this.mediaRecorder) {
       try {
@@ -3531,46 +3976,66 @@ cleanupScrollbarDrag() {
   },
 
   async saveAnnotation() {
-    if (!this.recordedBlob || !this.currentBookId || !this.currentChapter) return;
+     if (!this.recordedBlob || !this.currentBookId || !this.currentChapter) return;
 
-    const btn = this.dom.recordSave;
-    btn.textContent = 'Saving...';
-    btn.disabled = true;
+     const btn = this.dom.recordSave;
+     btn.textContent = 'Saving...';
+     btn.disabled = true;
 
-    try {
-      const formData = new FormData();
-      const ext = this.getAudioExtension(this._recordingMimeType || this.recordedBlob?.type || '');
-      formData.append('audio', this.recordedBlob, `annotation-${Date.now()}.${ext}`);
-      formData.append('bookId', this.currentBookId);
-      formData.append('chapterHref', this.currentChapter);
-      formData.append('textExcerpt', this.dom.recordExcerpt.textContent);
-      formData.append('duration', this.recordSeconds);
-      if (this.replyToAnnotationId) {
-        formData.append('parentId', this.replyToAnnotationId);
-      }
-      if (this.annotationCfi) {
-        formData.append('cfi', this.annotationCfi);
-      }
+     try {
+       const formData = new FormData();
+       const ext = this.getAudioExtension(this._recordingMimeType || this.recordedBlob?.type || '');
+       formData.append('audio', this.recordedBlob, `annotation-${Date.now()}.${ext}`);
+       formData.append('bookId', this.currentBookId);
+       formData.append('chapterHref', this.currentChapter);
+       formData.append('textExcerpt', this.dom.recordExcerpt.textContent);
+       formData.append('duration', this.recordSeconds);
+       if (this.replyToAnnotationId) {
+         formData.append('parentId', this.replyToAnnotationId);
+       }
+       if (this.annotationCfi) {
+         formData.append('cfi', this.annotationCfi);
+       }
+       // Capture exact location index from the selected CFI for precise scrollbar marker positioning.
+       // Call locationFromCfi NOW (before highlights modify the DOM) so the CFI is still valid.
+       let locIdx = null;
+       if (this.annotationCfi) {
+         try {
+           const pointCfi = this.cfiStartPoint(this.annotationCfi);
+           locIdx = this.epub?.locations?.locationFromCfi?.(pointCfi);
+         } catch {}
+       }
+       if (locIdx == null || locIdx < 0) {
+         try { locIdx = this.epub?.locations?.current?.(); } catch {}
+       }
+       if (locIdx == null || locIdx < 0) locIdx = this.currentLocationIndex;
+       if (locIdx != null && locIdx >= 0) {
+         formData.append('locationIndex', locIdx);
+       }
 
-      await API.createVoiceAnnotation(formData);
+       await API.createVoiceAnnotation(formData);
 
-      this.closeRecordModal();
-      this.highlightsRenderedChapter = null;
-      clearTimeout(this._highlightRetryTimer);
-      this._highlightRendering = false;
-      await this.loadAnnotations();
-      await this.loadAllBookAnnotations();
-      await this.loadBooks(); // Update counts
-    } catch (err) {
-      console.error('Failed to save annotation:', err);
-      alert('Failed to save annotation. Please try again.');
-    } finally {
-      btn.textContent = 'Save Annotation';
-      btn.disabled = false;
-    }
-  },
+       this.closeRecordModal();
+       this.clearIframeSelection();
+       // Hiding the modal triggers a viewport resize which causes epub.js
+       // to briefly re-render the page.  Wait for the re-render to settle.
+       await new Promise(resolve => setTimeout(resolve, 400));
+       this.highlightsRenderedChapter = null;
+       clearTimeout(this._highlightRetryTimer);
+       this._highlightRendering = false;
+       await this.loadAnnotations();
+       await this.loadAllBookAnnotations();
+       await this.loadBooks(); // Update counts
+      } catch (err) {
+        console.error('Failed to save annotation:', err);
+        alert('Failed to save annotation. Please try again.');
+      } finally {
+       btn.textContent = 'Save Annotation';
+       btn.disabled = false;
+     }
+   },
 
-  async saveTextAnnotation() {
+   async saveTextAnnotation() {
     const text = this.dom.annotationText.value.trim();
     if (!text || !this.currentBookId || !this.currentChapter) return;
 
@@ -3578,35 +4043,63 @@ cleanupScrollbarDrag() {
     btn.textContent = 'Saving...';
     btn.disabled = true;
 
-    try {
-      const data = {
-        bookId: this.currentBookId,
-        chapterHref: this.currentChapter,
-        textExcerpt: this.dom.recordExcerpt.textContent,
-        note: text,
-        cfi: this.annotationCfi,
-      };
-      if (this.replyToAnnotationId) {
-        data.parentId = this.replyToAnnotationId;
+   try {
+       // Capture exact location index from the selected CFI for precise scrollbar marker positioning.
+       // Call locationFromCfi NOW (before highlights modify the DOM) so the CFI is still valid.
+       let locIdx = null;
+       if (this.annotationCfi) {
+         try {
+           const pointCfi = this.cfiStartPoint(this.annotationCfi);
+           locIdx = this.epub?.locations?.locationFromCfi?.(pointCfi);
+         } catch {}
+       }
+       if (locIdx == null || locIdx < 0) {
+         try { locIdx = this.epub?.locations?.current?.(); } catch {}
+       }
+       if (locIdx == null || locIdx < 0) locIdx = this.currentLocationIndex;
+
+       const data = {
+         bookId: this.currentBookId,
+         chapterHref: this.currentChapter,
+         textExcerpt: this.dom.recordExcerpt.textContent,
+         note: text,
+         cfi: this.annotationCfi,
+         locationIndex: locIdx,
+       };
+       if (this.replyToAnnotationId) {
+         data.parentId = this.replyToAnnotationId;
+       }
+
+       await API.createAnnotation(data);
+
+     this.closeRecordModal();
+        this.clearIframeSelection();
+        // Hiding the modal triggers a viewport resize which causes epub.js
+        // to briefly re-render the page.  Wait for the re-render to settle
+        // before loading annotations and rendering highlights.
+        await new Promise(resolve => setTimeout(resolve, 400));
+        this.highlightsRenderedChapter = null;
+        clearTimeout(this._highlightRetryTimer);
+        this._highlightRendering = false;
+        await this.loadAnnotations();
+        await this.loadAllBookAnnotations();
+        await this.loadBooks();
+        // Second render pass after iframes have fully settled from the modal-close resize
+        setTimeout(() => {
+          if (this._currentChapterAnnotations && this._currentChapterAnnotations.length) {
+            this._highlightRendering = false;
+            this.renderHighlights(this._currentChapterAnnotations);
+          }
+        }, 500);
+      } catch (err) {
+        console.error('Failed to save annotation:', err);
+        alert('Failed to save annotation. Please try again.');
+      } finally {
+        this._saving = false;
+        btn.textContent = 'Save Note';
+        btn.disabled = false;
       }
-
-      await API.createAnnotation(data);
-
-      this.closeRecordModal();
-      this.highlightsRenderedChapter = null;
-      clearTimeout(this._highlightRetryTimer);
-      this._highlightRendering = false;
-      await this.loadAnnotations();
-      await this.loadAllBookAnnotations();
-      await this.loadBooks();
-    } catch (err) {
-      console.error('Failed to save annotation:', err);
-      alert('Failed to save annotation. Please try again.');
-    } finally {
-      btn.textContent = 'Save Note';
-      btn.disabled = false;
-    }
-  },
+   },
 
   generateWaveformBars() {
     const container = this.dom.recordWaveform.querySelector('.waveform-bars');

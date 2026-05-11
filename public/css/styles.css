@@ -1269,6 +1269,63 @@ body {
   flex-shrink: 0;
 }
 
+/* ── Mobile Floating Toolbar ── */
+.selection-toolbar.floating-mobile {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  background: rgba(18, 18, 18, 0.94);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.4);
+  z-index: 99999;
+  -webkit-tap-highlight-color: transparent;
+}
+.selection-toolbar.floating-mobile .toolbar-excerpt {
+  flex: 1;
+  padding: 0 4px;
+  font-size: 0.75rem;
+  color: rgba(255, 255, 255, 0.7);
+  font-style: italic;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.selection-toolbar.floating-mobile button {
+  padding: 12px 14px;
+  min-height: 44px;
+  min-width: 44px;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  color: #fff;
+  font-family: var(--font-sans);
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+.selection-toolbar.floating-mobile button:active {
+  background: rgba(255, 255, 255, 0.15);
+}
+.selection-toolbar.floating-mobile #annotate-btn {
+  color: #ffd54f;
+  gap: 4px;
+  display: flex;
+  align-items: center;
+  padding: 12px 20px;
+  min-height: 48px;
+  min-width: 80px;
+  font-weight: 700;
+}
+.selection-toolbar.floating-mobile #dismiss-toolbar {
+  padding: 10px 12px;
+  color: rgba(255, 255, 255, 0.5);
+}
+
 /* ── Mobile Bottom Bar Toolbar ── */
 .selection-toolbar.mobile-bottom-bar {
   position: fixed;
@@ -1676,11 +1733,23 @@ body.theme-sepia .epub-reader .epub-read body {
     align-items: flex-end;
   }
   .modal.active-keyboard {
-    align-items: center;
+    align-items: flex-start;
+    padding-top: 8px;
   }
   .modal.active-keyboard .modal-content {
-    max-height: 60dvh;
+    max-height: 45vh;
     margin-bottom: 0;
+    overflow-y: auto;
+    padding-bottom: max(8px, env(safe-area-inset-bottom));
+  }
+  .modal.active-keyboard .text-annotation-area textarea {
+    min-height: 60px;
+    max-height: 100px;
+  }
+  .modal.active-keyboard .record-excerpt {
+    max-height: 40px;
+    overflow: hidden;
+    margin-bottom: 6px;
   }
 
   /* ── Touch-friendly tap targets ── */
@@ -2380,13 +2449,6 @@ body.theme-sepia .epub-reader .epub-read body {
     overflow-y: auto;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
-  }
-
-  /* Ensure the text annotation area is focusable with keyboard */
-  .modal.active-keyboard .modal-content {
-    /* Use visual viewport height when available */
-    max-height: calc(80dvh - 200px);
-    padding-bottom: max(16px, env(safe-area-inset-bottom));
   }
 
   /* Make the annotation textarea more comfortable on mobile */

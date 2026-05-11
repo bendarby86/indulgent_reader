@@ -1,0 +1,11 @@
+{
+  "name": "Indulgent Reader",
+  "short_name": "Reader",
+  "description": "A social reader",
+  "start_url": "/",
+  "display": "fullscreen",
+  "orientation": "any",
+  "theme_color": "#1a1a2e",
+  "background_color": "#1a1a2e",
+  "icons": []
+}

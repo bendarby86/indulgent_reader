@@ -76,6 +76,17 @@ app.get("/js/:file", (c) => {
   return serveFile(c, join(jsDir, file), jsDir);
 });
 
+// Serve other static files from public/ (manifest, icons, etc.)
+app.get("/:file", (c) => {
+  const file = c.req.param("file");
+  const publicDir = join(process.cwd(), "public");
+  const filePath = join(publicDir, file);
+  if (!filePath.replace(/\\/g, "/").startsWith(publicDir.replace(/\\/g, "/"))) {
+    return c.body("Not Found", 404);
+  }
+  return serveFile(c, filePath, publicDir);
+});
+
 const port = parseInt(process.env.PORT || "3456");
 
 // Clean up expired sessions every hour

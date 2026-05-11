@@ -41,23 +41,24 @@ db.exec(`
     added_at    TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
-  CREATE TABLE IF NOT EXISTS annotations (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    book_id      INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-    chapter_href TEXT NOT NULL,
-    css_selector TEXT,
-    text_excerpt TEXT NOT NULL,
-    note         TEXT,
-    start_offset INTEGER,
-    end_offset   INTEGER,
-    user_id      INTEGER NOT NULL REFERENCES users(id),
-    user_name    TEXT NOT NULL,
-    user_color   TEXT NOT NULL,
-    audio_path   TEXT,
-    duration     REAL,
-    parent_id    INTEGER REFERENCES annotations(id) ON DELETE CASCADE,
-    created_at   TEXT NOT NULL DEFAULT (datetime('now'))
-  );
+   CREATE TABLE IF NOT EXISTS annotations (
+     id           INTEGER PRIMARY KEY AUTOINCREMENT,
+     book_id      INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+     chapter_href TEXT NOT NULL,
+     css_selector TEXT,
+     text_excerpt TEXT NOT NULL,
+     note         TEXT,
+     start_offset INTEGER,
+     end_offset   INTEGER,
+     location_index INTEGER,
+     user_id      INTEGER NOT NULL REFERENCES users(id),
+     user_name    TEXT NOT NULL,
+     user_color   TEXT NOT NULL,
+     audio_path   TEXT,
+     duration     REAL,
+     parent_id    INTEGER REFERENCES annotations(id) ON DELETE CASCADE,
+     created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+   );
 
   CREATE INDEX IF NOT EXISTS idx_annotations_book ON annotations(book_id);
   CREATE INDEX IF NOT EXISTS idx_annotations_chapter ON annotations(book_id, chapter_href);
@@ -77,6 +78,7 @@ db.exec(`
 
 // Migrations for existing tables
 try { db.exec("ALTER TABLE annotations ADD COLUMN note TEXT"); } catch {}
+try { db.exec("ALTER TABLE annotations ADD COLUMN location_index INTEGER"); } catch {}
 
  // Reading progress table (created or migrated)
   db.exec(`
@@ -287,16 +289,17 @@ const annotations = {
   },
   add(params: {
     bookId: number; chapterHref: string; cssSelector?: string; textExcerpt: string;
-    note?: string; startOffset?: number; endOffset?: number; userId: number; userName: string; userColor: string;
+    note?: string; startOffset?: number; endOffset?: number; locationIndex?: number;
+    userId: number; userName: string; userColor: string;
     audioPath?: string; duration?: number; parentId?: number;
   }) {
     const info = db.prepare(`
-      INSERT INTO annotations (book_id, chapter_href, css_selector, text_excerpt, note, start_offset, end_offset,
+      INSERT INTO annotations (book_id, chapter_href, css_selector, text_excerpt, note, start_offset, end_offset, location_index,
         user_id, user_name, user_color, audio_path, duration, parent_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       params.bookId, params.chapterHref, params.cssSelector ?? null, params.textExcerpt, params.note ?? null,
-      params.startOffset ?? null, params.endOffset ?? null,
+      params.startOffset ?? null, params.endOffset ?? null, params.locationIndex ?? null,
       params.userId, params.userName, params.userColor,
       params.audioPath ?? null, params.duration ?? null, params.parentId ?? null
     );
@@ -320,6 +323,7 @@ type AnnotationRow = {
   id: number; book_id: number; chapter_href: string; css_selector: string | null;
   text_excerpt: string; note: string | null;
   start_offset: number | null; end_offset: number | null;
+  location_index: number | null;
   user_id: number; user_name: string; user_color: string;
   audio_path: string | null; duration: number | null;
   parent_id: number | null; created_at: string;
